@@ -1,4 +1,4 @@
-import os, subprocess, sys, tempfile, unittest
+import os, re, subprocess, sys, tempfile, unittest
 
 import diff_decoder as dd
 
@@ -193,6 +193,18 @@ class Decoder(unittest.TestCase):
         self.assertIn(f'đã đọc 0/{len(found)}', out)
         self.assertIn('localStorage', out)
         self.assertNotIn('http', out)
+
+    def test_the_top_of_the_page_links_to_each_level_with_its_size(self):
+        found = self.pieces()
+        out = dd.page(found, {}, 'work')
+        top = out[:out.index('<section')]
+        links = re.findall(r'<a href="#(muc-\d)">(.*?)</a>', top)
+        levels = sorted({p.level for p in found})
+        self.assertEqual([anchor for anchor, _ in links], [f'muc-{level}' for level in levels])
+        for (anchor, text), level in zip(links, levels):
+            mine = [p for p in found if p.level == level]
+            self.assertIn(f'{len(mine)} mục · {sum(p.added + p.removed for p in mine)} dòng', text)
+            self.assertIn(f'<section id="{anchor}"', out)
 
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))

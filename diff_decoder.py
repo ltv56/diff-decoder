@@ -174,6 +174,7 @@ html{color-scheme:light}:root{--bg:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
 main{max-width:1360px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
 .dim,.sum{color:var(--dim)}.flow{margin:20px 0 0}.flow b{font-weight:600}
+.level-index{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:20px}.level-index a{color:inherit;text-underline-offset:3px}
 section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{display:flex;gap:12px;align-items:baseline}
 .head .n{margin-left:auto;color:var(--dim);white-space:nowrap}
 .warn h2{color:var(--mark)}.fn{margin-top:26px}.fn h3{font-size:16px;margin:0;font-weight:600}.where{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
@@ -237,6 +238,7 @@ def show(piece):
 
 def page(found, notes, head):
     out = []
+    links = []
     for level, title, why in LEVELS:
         mine = sorted((p for p in found if p.level == level), key=lambda p: not p.say)
         if not mine:
@@ -245,15 +247,19 @@ def page(found, notes, head):
         if level >= 3 and not any(p.stale or p.flags for p in mine):
             body = f'<details><summary>Mở {len(mine)} mục</summary>{body}</details>'
         count = sum(p.added + p.removed for p in mine)
-        out.append(f'<section><div class="head{" warn" if level == 0 else ""}"><h2>{title}</h2><span class="n">{len(mine)} mục · {count} dòng</span></div>'
+        size = f'{len(mine)} mục · {count} dòng'
+        anchor = f'muc-{level}'
+        links.append(f'<a href="#{anchor}">{title} · {size}</a>')
+        out.append(f'<section id="{anchor}"><div class="head{" warn" if level == 0 else ""}"><h2>{title}</h2><span class="n">{size}</span></div>'
                    f'<div class="sum">{why}</div>{body}</section>')
     title = esc(notes.get('title', 'Đọc diff'))
     flow = ' → '.join(f'<b>{esc(s)}</b>' for s in notes.get('flow', []))
+    index = f'<nav class="level-index" aria-label="Chỉ mục">{"".join(links)}</nav>' if links else ''
     return (f'<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{title}</title><style>{CSS}</style><main><h1>{title}</h1><div class="dim">Tính đến commit {esc(head)} · '
             f'{sum(p.added + p.removed for p in found)} dòng thay đổi · '
             f'<span id="read-count" aria-live="polite">đã đọc 0/{len(found)}</span></div>'
-            + (f'<p class="flow">{flow}</p>' if flow else '') + ''.join(out) + f'</main><script>{SCRIPT}</script></html>')
+            + (f'<p class="flow">{flow}</p>' if flow else '') + index + ''.join(out) + f'</main><script>{SCRIPT}</script></html>')
 
 
 def main():
