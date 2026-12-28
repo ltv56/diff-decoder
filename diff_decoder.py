@@ -1,11 +1,12 @@
 """Turns a branch's diff into one page to read, ordered by risk and cut by function.
 
-python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [--out page.html]
+python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [--out page.html] [--hashes]
 
-notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note}].
+notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}].
 Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names only. 0 is "nobody sorted this yet".
 """
-import argparse, fnmatch, html, json, re, subprocess
+import argparse, fnmatch, hashlib, html, json, re, subprocess
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)')
@@ -29,6 +30,8 @@ class Piece:
     level: int = 0
     say: list = field(default_factory=list)
     note: str = ''
+    hash: str = ''
+    stale: bool = False
 
     @property
     def added(self):
@@ -116,6 +119,11 @@ def pieces(repo, base, head, notes):
             text = []  # the file was deleted
         spans = functions(text) if path.endswith('.rs') else []
         owner = {no: k for k, (_, first, last) in enumerate(spans) for no in range(first, last + 1)}
+        # A note covers every function with the same name, even unchanged ones.
+        hashes = defaultdict(hashlib.sha256)
+        for no, line in enumerate(text, 1):
+            name = spans[owner[no]][0] if no in owner else ''
+            hashes[name].update((line + '\n').encode('utf-8'))
         touched = {owner[no] for no in [*added, *removed] if no in owner}
         rest = Piece(path, '', new_file)
         parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
@@ -124,7 +132,10 @@ def pieces(repo, base, head, notes):
             piece.lines += [Line(None, '-', t) for t in removed.get(no, [])]
             if no <= len(text) and (no in added or piece is not rest):
                 piece.lines.append(Line(no, '+' if no in added else ' ', text[no - 1]))
-        found += [p for p in [rest, *parts.values()] if p.lines or not (added or removed)]
+        for piece in [rest, *parts.values()]:
+            if piece.lines or not (added or removed):
+                piece.hash = hashes[piece.name].hexdigest()[:12]
+                found.append(piece)
     for piece in found:
         piece.level = level_of(piece, notes.get('rules', []))
     for about in notes.get('functions', []):
@@ -133,6 +144,7 @@ def pieces(repo, base, head, notes):
             raise ValueError(f'notes describe {about["path"]} · {about["fn"]}, which the diff does not touch')
         for piece in hits:
             piece.level, piece.say, piece.note = about['level'], about.get('say', []), about.get('note', '')
+            piece.stale = 'hash' in about and about['hash'] != piece.hash
     return found
 
 
@@ -170,12 +182,15 @@ def code(piece):
 def show(piece):
     size = f'{piece.added} dòng mới' + (f', {piece.removed} dòng bỏ' if piece.removed else '')
     head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3><div class="where">{esc(piece.path)} · {size}</div>'
+    if piece.stale:
+        head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
+    body = code(piece)
+    if piece.level != 1 and not piece.stale:
+        body = f'<details><summary>Xem code</summary>{body}</details>'
     if not piece.say:
-        body = code(piece) if piece.level == 1 else f'<details><summary>Xem code</summary>{code(piece)}</details>'
         return f'<div class="fn">{head}<div class="two" style="grid-template-columns:1fr">{body}</div></div>'
     rows = ''.join('<tr>' + ''.join(f'<td>{esc(part.strip())}</td>' for part in line.split('→', 1)) + '</tr>' for line in piece.say)
     note = f'<p class="note"><b>Để ý:</b> {esc(piece.note)}</p>' if piece.note else ''
-    body = code(piece) if piece.level == 1 else f'<details><summary>Xem code</summary>{code(piece)}</details>'
     return f'<div class="fn">{head}<div class="two"><div class="say"><table>{rows}</table>{note}</div><div>{body}</div></div></div>'
 
 
@@ -186,7 +201,7 @@ def page(found, notes, head):
         if not mine:
             continue
         body = ''.join(map(show, mine))
-        if level >= 3:
+        if level >= 3 and not any(p.stale for p in mine):
             body = f'<details><summary>Mở {len(mine)} mục</summary>{body}</details>'
         count = sum(p.added + p.removed for p in mine)
         out.append(f'<section><div class="head{" warn" if level == 0 else ""}"><h2>{title}</h2><span class="n">{len(mine)} mục · {count} dòng</span></div>'
@@ -205,12 +220,17 @@ def main():
     ap.add_argument('--head', default='HEAD')
     ap.add_argument('--notes')
     ap.add_argument('--out', default='diff-decoder.html')
+    ap.add_argument('--hashes', action='store_true', help='print hashes instead of writing a page')
     args = ap.parse_args()
     notes = {}
     if args.notes:
         with open(args.notes, encoding='utf-8') as f:
             notes = json.load(f)
     found = pieces(args.repo, args.base, args.head, notes)
+    if args.hashes:
+        for piece in found:
+            print(piece.hash, piece.path, piece.name, sep='\t')
+        return
     with open(args.out, 'w', encoding='utf-8', newline='\n') as f:
         f.write(page(found, notes, git(args.repo, 'rev-parse', '--short', args.head).strip()))
     for level, title, _ in LEVELS:

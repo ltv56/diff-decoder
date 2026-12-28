@@ -20,4 +20,7 @@ python diff_decoder.py <repo> --base main --notes notes.json --out page.html
 Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 test names only. What no rule covers is shown first.
 Functions are recognised in Rust files; other files are shown as one piece.
 
+Run `python diff_decoder.py <repo> --base main --hashes` to print the hash, path and function name for each piece, separated by tabs. This writes no page.
+Copy the hash into the optional `hash` field of a `functions` entry. If the code changes, the page marks the description as old and shows the code.
+
 Python 3.12, no packages. Tests: `python -B -m unittest`.

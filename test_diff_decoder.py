@@ -1,4 +1,4 @@
-import os, subprocess, tempfile, unittest
+import os, subprocess, sys, tempfile, unittest
 
 import diff_decoder as dd
 
@@ -105,6 +105,55 @@ class Decoder(unittest.TestCase):
     def test_a_description_of_nothing_is_an_error(self):
         with self.assertRaisesRegex(ValueError, 'missing_fn'):
             self.pieces({'functions': [{'path': 'src/a.rs', 'fn': 'missing_fn', 'level': 2, 'say': []}]})
+
+    def hashes(self):
+        return {(p.path, p.name): p.hash for p in self.pieces()}
+
+    def test_a_hash_ignores_line_endings(self):
+        before = self.hashes()
+        self.write('src/a.rs', NEW.replace('\n', '\r\n'))
+        self.commit()
+        after = self.hashes()
+        for key in [('src/a.rs', 'kept'), ('src/a.rs', '')]:
+            self.assertEqual(after[key], before[key])
+
+    def test_a_hash_changes_only_with_its_own_function(self):
+        before = self.hashes()
+        self.write('src/a.rs', NEW.replace('x + 2', 'x + 3'))
+        self.commit()
+        after = self.hashes()
+        self.assertNotEqual(after['src/a.rs', 'kept'], before['src/a.rs', 'kept'])
+        self.assertEqual(after['src/a.rs', 'asks'], before['src/a.rs', 'asks'])
+
+    def test_functions_with_the_same_name_share_a_hash(self):
+        two = 'impl A {\n    fn go() {\n        1;\n    }\n}\nimpl B {\n    fn go() {\n        2;\n    }\n}\n'
+        self.write('src/two.rs', two)
+        self.commit()
+        self.assertEqual(len({p.hash for p in self.pieces() if p.name == 'go'}), 1)
+
+    def described(self, level=2, **extra):
+        notes = {'functions': [{'path': 'src/a.rs', 'fn': 'asks', 'level': level, 'say': ['a → b'], **extra}]}
+        return self.pieces(notes)
+
+    def test_a_description_of_changed_code_is_marked_old(self):
+        now = self.hashes()['src/a.rs', 'asks']
+        for extra, old in [({'hash': now}, False), ({'hash': '000000000000'}, True), ({}, False)]:
+            found = self.described(**extra)
+            piece = next(p for p in found if p.name == 'asks')
+            self.assertEqual(piece.stale, old, extra)
+            self.assertEqual('đã cũ' in dd.page(found, {}, 'work'), old, extra)
+
+    def test_an_old_description_is_not_folded_away(self):
+        found = self.described(level=3, hash='000000000000')
+        self.assertNotIn('<details', dd.show(next(p for p in found if p.name == 'asks')))
+        self.assertNotIn('Mở 1 mục', dd.page(found, {}, 'work'))
+
+    def test_the_hashes_command_prints_them_and_writes_no_page(self):
+        out = os.path.join(self.dir.name, 'page.html')
+        run = subprocess.run([sys.executable, '-B', dd.__file__, self.dir.name, '--head', 'work', '--hashes', '--out', out],
+                             capture_output=True, encoding='utf-8', check=True, timeout=60)
+        self.assertIn(f'{self.hashes()["src/a.rs", "kept"]}\tsrc/a.rs\tkept', run.stdout.splitlines())
+        self.assertFalse(os.path.exists(out))
 
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
