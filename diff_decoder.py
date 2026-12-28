@@ -8,10 +8,14 @@ Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names on
 import argparse, fnmatch, hashlib, html, json, re, subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
-from flags import RUST, delimiters, file_flags, rust_scan, tokens
+from flags import Flag, RUST, delimiters, file_flags, rust_scan, tokens
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+((?:r#)?\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+FLAG_ORDER = {kind: rank for rank, kind in enumerate((
+    'no-where', 'sql-format', 'migration', 'test-removed', 'test-ignored',
+    'dependency', 'custom', 'panic', 'unsafe',
+))}
 
 
 @dataclass
@@ -34,7 +38,7 @@ class Piece:
     hash: str = ''
     stale: bool = False
     mark: str = ''
-    flags: list = field(default_factory=list)
+    flags: list[Flag] = field(default_factory=list)
 
     @property
     def added(self):
@@ -256,6 +260,18 @@ def code(piece):
     return '<pre>' + ''.join(f'<span class="{"flagged" if l.no in flagged else kinds[l.kind]}"><i>{l.no or "−"}</i>{esc(l.text) or " "}</span>' for l in piece.lines) + '</pre>'
 
 
+def flag_rows(flags):
+    groups = defaultdict(set)
+    for flag in sorted(flags, key=lambda f: (FLAG_ORDER[f.kind], f.no or 0)):
+        groups[flag.kind, flag.text].add(flag.no)
+    rows = []
+    for (_, message), numbers in groups.items():
+        lines = ', '.join(str(no) for no in sorted(numbers - {None}))
+        where = f'Dòng {lines}' if lines else 'Cả tệp'
+        rows.append(f'<li>{where} · {esc(message)}</li>')
+    return ''.join(rows)
+
+
 def show(piece):
     size = f'{piece.added} dòng mới' + (f', {piece.removed} dòng bỏ' if piece.removed else '')
     head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3><div class="where">{esc(piece.path)} · {size}</div>'
@@ -264,8 +280,7 @@ def show(piece):
         head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
     body = code(piece)
     if piece.flags:
-        rows = ''.join(f'<li>{f"Dòng {f.no}" if f.no else "Cả tệp"} · {esc(f.text)}</li>'
-                       for f in sorted(piece.flags, key=lambda f: f.no or 0))
+        rows = flag_rows(piece.flags)
         body = f'<div><div class="flags"><b>Cờ đỏ</b><ul>{rows}</ul></div>{body}</div>'
     elif piece.level != 1 and not piece.stale:
         body = f'<details><summary>Xem code</summary>{body}</details>'
@@ -294,7 +309,8 @@ def page(found, notes, head, rules=()):
     out = []
     links = []
     for level, title, why in LEVELS:
-        mine = sorted((p for p in found if p.level == level), key=lambda p: not p.say)
+        mine = sorted((p for p in found if p.level == level),
+                      key=lambda p: (min((FLAG_ORDER[f.kind] for f in p.flags), default=len(FLAG_ORDER)), not p.say))
         if not mine:
             continue
         body = ''.join(map(show, mine))

@@ -136,6 +136,36 @@ class CfgTest(unittest.TestCase):
         found = dd.file_flags('src/s.rs', False, lines, {1, 4}, {}, [])
         self.assertEqual([(f.no, f.kind) for f in found], [(None, 'test-removed')])
 
+class Noise(unittest.TestCase):
+    def found(self, path, lines):
+        return list(dd.file_flags(path, True, lines, set(range(1, len(lines) + 1)), {}, []))
+
+    def test_test_code_raises_no_flag_for_sql_panics_or_unsafe(self):
+        code = ['fn f() {', '    run("DELETE FROM x");', '    let q = format!("DELETE FROM x WHERE id = {id}");',
+                '    unsafe { maybe().unwrap() }', '}']
+        for path in ['tests/t.rs', 'src/tests.rs', 'src/a/restore_tests.rs', 'src/a_test.rs']:
+            self.assertEqual(self.found(path, code), [], path)
+        inside = ['#[cfg(test)]', 'mod tests {', *code, '}', 'fn real() {', '    run("DELETE FROM y");', '}']
+        self.assertEqual([(f.no, f.kind) for f in self.found('src/a.rs', inside)], [(10, 'no-where')])
+
+    def piece(self, name, *flags):
+        lines = [dd.Line(no, '+', f'line {no}') for no in range(1, 6)]
+        return dd.Piece('src/a.rs', name, True, lines, level=1, flags=[dd.Flag(*f) for f in flags])
+
+    def test_one_row_for_each_kind_of_flag_in_a_piece(self):
+        shown = dd.show(self.piece('f', (2, 'unsafe', 'uses unsafe'), (3, 'unsafe', 'uses unsafe'), (4, 'unsafe', 'uses unsafe')))
+        self.assertEqual(shown.count('uses unsafe'), 1)
+        self.assertIn('Dòng 2, 3, 4 · uses unsafe', shown)
+        self.assertEqual(shown.count('class="flagged"'), 3)
+
+    def test_sql_flags_come_before_panics_and_unsafe(self):
+        noisy = self.piece('noisy', (1, 'unsafe', 'U'), (2, 'panic', 'P'))
+        sql = self.piece('sql', (3, 'unsafe', 'U'), (4, 'no-where', 'W'))
+        shown = dd.show(sql)
+        self.assertLess(shown.index('· W'), shown.index('· U'))
+        page = dd.page([noisy, sql], {}, 'h')
+        self.assertLess(page.index('<h3>sql</h3>'), page.index('<h3>noisy</h3>'))
+
 
 if __name__ == '__main__':
     unittest.main()

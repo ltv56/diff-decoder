@@ -34,10 +34,12 @@ Use `broken_on` to record the commit or date and what you removed to see the tes
 
 ## Red flags
 
-The page keeps flagged pieces open and highlights the relevant head lines. File-level warnings cover deleted tests and changed migrations. The command prints the total as `Cờ đỏ: <count>`.
+The page keeps flagged pieces open and highlights every flagged line in the head revision. Each piece shows one row per flag kind and message, with all matching line numbers. The command prints the total number of flag occurrences as `Cờ đỏ: <count>`.
+
+Row priority runs from missing SQL `WHERE` through SQL `format!`, changed migration, removed test, ignored test, new dependency, custom rule, panic and unsafe. Within each level, pieces are sorted by their most serious flag, with unflagged pieces last. Pieces with descriptions come first when the flag priority ties.
 
 - In Rust string literals and SQL files, a changed `UPDATE … SET` or `DELETE FROM` without a top-level `WHERE` raises a flag. Removing only the condition is enough. A changed Rust `format!` call also raises a flag when its SQL contains a placeholder.
-- In Rust, added `unwrap()`, `expect(`, `panic!` and `unsafe` raise flags outside test files, `#[cfg(test)]` items and test functions. An added `#[ignore]` or a test removed since the merge base raises its own flag.
+- In Rust, added `unwrap()`, `expect(`, `panic!` and `unsafe` raise flags. The SQL, panic and unsafe checks skip `tests.rs`, `*_tests.rs`, `*_test.rs`, files under `tests/`, Rust `#[cfg(test)]` items and `#[test]` functions. An added `#[ignore]` or a test removed since the merge base raises its own flag, including in test code.
 - Editing or deleting an existing file under `migrations/` raises a flag. For Cargo manifests, the check compares dependency names across regular, dev, build, target and workspace tables. Version changes alone do not raise flags.
 
 Each optional `flags` entry in the notes has a Python regular expression (`pattern`), a Vietnamese message (`text`), and an optional path glob (`path`). It searches each added line as written, including comments and strings.

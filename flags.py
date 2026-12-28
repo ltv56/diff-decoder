@@ -1,6 +1,6 @@
 """Review flags for a single file in a git diff."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fnmatch
 import re
 import tomllib
@@ -162,19 +162,22 @@ def rust_scan(source, added, test_file):
                     j = ends.get(j, j) + 1
                 # An unclosed '<' may be an operator in a discriminant.
                 test_end = max(test_end, (angle_start if angles else j) - 1)
-        if no in added and i > test_end and not test_file:
+        in_test = test_file or i <= test_end
+        if no in added and not in_test:
             if word == 'unsafe':
                 flags.append(Flag(no, 'unsafe', 'Dòng mới dùng unsafe.'))
             elif ((word == 'unwrap' and words[i + 1:i + 3] == ['(', ')'])
                   or (word == 'expect' and words[i + 1:i + 2] == ['('])
                   or (word == 'panic' and words[i + 1:i + 2] == ['!'])):
                 flags.append(Flag(no, 'panic', f'{word} có thể làm chương trình dừng.'))
-        if '"' not in word or word.startswith("'"):
+        if test_file or '"' not in word or word.startswith("'"):
             continue
         macro = None
         if i >= 3 and words[i - 3:i - 1] == ['format', '!'] and i - 1 in ends:
             macro = items[i - 3][1], items[ends[i - 1]][1]
-        regions.extend(literal_regions(word, no, macro))
+        for region in literal_regions(word, no, macro):
+            # Keep the span for matching deletions if an item becomes production code.
+            regions.append(replace(region, warning='') if in_test else region)
     return flags, regions, tests
 
 
@@ -241,8 +244,9 @@ def file_flags(path, new_file, lines, added, removed, rules):
     parts = path.split('/')
     if not new_file and 'migrations' in parts[:-1]:
         yield Flag(None, 'migration', 'Tệp migration có từ trước đã thay đổi.')
+    test_file = 'tests' in parts[:-1] or parts[-1] == 'tests.rs' or path.endswith(('_tests.rs', '_test.rs'))
     rust = path.endswith('.rs')
-    if not (rust or path.endswith('.sql') or parts[-1] == 'Cargo.toml'):
+    if not (rust or (path.endswith('.sql') and not test_file) or parts[-1] == 'Cargo.toml'):
         return
     old, old_to_new = [], [None]
     for no in range(1, len(lines) + 2):
@@ -256,7 +260,6 @@ def file_flags(path, new_file, lines, added, removed, rules):
         yield from dependency_flags(old, lines)
         return
     if rust:
-        test_file = 'tests' in parts[:-1] or path.endswith('_test.rs')
         flags, current, tests = rust_scan('\n'.join(lines), added, test_file)
         yield from flags
         _, previous, old_tests = rust_scan('\n'.join(old), set(), test_file) if old else ([], [], set())
