@@ -155,6 +155,45 @@ class Decoder(unittest.TestCase):
         self.assertIn(f'{self.hashes()["src/a.rs", "kept"]}\tsrc/a.rs\tkept', run.stdout.splitlines())
         self.assertFalse(os.path.exists(out))
 
+    def marks(self):
+        return {(p.path, p.name): p.mark for p in self.pieces()}
+
+    def test_a_read_mark_changes_only_with_its_own_code(self):
+        before = self.marks()
+        self.write('src/a.rs', NEW.replace('x + 2', 'x + 3').replace('\n', '\r\n'))
+        self.write('tests/new.rs', 'fn n() {\r\n    ok();\r\n}\r\n')
+        self.commit()
+        after = self.marks()
+        self.assertNotEqual(after['src/a.rs', 'kept'], before['src/a.rs', 'kept'])
+        self.assertEqual(after['src/a.rs', 'asks'], before['src/a.rs', 'asks'])
+        self.assertEqual(after['tests/new.rs', 'n'], before['tests/new.rs', 'n'])
+
+    def test_a_read_mark_covers_the_removed_lines(self):
+        before_hash, before_mark = self.hashes()['src/a.rs', ''], self.marks()['src/a.rs', '']
+        self.git('checkout', '-q', 'main')
+        self.write('src/a.rs', OLD.replace('old();', 'older();'))
+        self.commit()
+        self.git('checkout', '-q', 'work')
+        self.git('merge', '-q', '-s', 'ours', 'main')
+        self.assertEqual(self.hashes()['src/a.rs', ''], before_hash)
+        self.assertNotEqual(self.marks()['src/a.rs', ''], before_mark)
+
+    def test_identical_functions_are_marked_separately(self):
+        one = 'impl A {\n    fn go() {\n        1;\n    }\n}\n'
+        self.write('src/two.rs', one + one.replace('impl A', 'impl B'))
+        self.commit()
+        self.assertEqual(len({p.mark for p in self.pieces() if p.name == 'go'}), 2)
+
+    def test_the_page_has_a_read_box_for_every_piece(self):
+        found = self.pieces()
+        out = dd.page(found, {}, 'work')
+        self.assertEqual(out.count('type="checkbox"'), len(found))
+        for piece in found:
+            self.assertIn(f'data-mark="{piece.mark}"', out)
+        self.assertIn(f'đã đọc 0/{len(found)}', out)
+        self.assertIn('localStorage', out)
+        self.assertNotIn('http', out)
+
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
 

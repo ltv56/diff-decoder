@@ -23,4 +23,6 @@ Functions are recognised in Rust files; other files are shown as one piece.
 Run `python diff_decoder.py <repo> --base main --hashes` to print the hash, path and function name for each piece, separated by tabs. This writes no page.
 Copy the hash into the optional `hash` field of a `functions` entry. If the code changes, the page marks the description as old and shows the code.
 
+Use the checkbox to mark a piece as read. Your browser remembers the check until the code shown in that piece changes.
+
 Python 3.12, no packages. Tests: `python -B -m unittest`.

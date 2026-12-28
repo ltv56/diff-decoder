@@ -32,6 +32,7 @@ class Piece:
     note: str = ''
     hash: str = ''
     stale: bool = False
+    mark: str = ''
 
     @property
     def added(self):
@@ -136,7 +137,11 @@ def pieces(repo, base, head, notes):
             if piece.lines or not (added or removed):
                 piece.hash = hashes[piece.name].hexdigest()[:12]
                 found.append(piece)
+    seen = defaultdict(int)
     for piece in found:
+        shown = json.dumps([piece.path, piece.name, [(l.kind, l.text) for l in piece.lines]])
+        seen[shown] += 1
+        piece.mark = hashlib.sha256(f'{shown}\n{seen[shown]}'.encode('utf-8')).hexdigest()[:16]
         piece.level = level_of(piece, notes.get('rules', []))
     for about in notes.get('functions', []):
         hits = [p for p in found if (p.path, p.name) == (about['path'], about['fn'])]
@@ -171,6 +176,27 @@ pre{margin:0;padding:8px 0;background:var(--soft);border-radius:8px;overflow:aut
 pre span{display:block;min-width:max-content;padding-right:12px}pre i{display:inline-block;width:52px;padding-right:12px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
 .add{background:var(--add)}.del{background:var(--del)}summary{cursor:pointer;color:var(--dim)}details>pre{margin-top:8px}.fn details{margin-top:6px}
 '''
+SCRIPT = '''
+const boxes = Array.from(document.querySelectorAll('input[data-mark]'));
+const count = document.getElementById('read-count');
+function updateReadCount() {
+    count.textContent = `đã đọc ${boxes.filter(box => box.checked).length}/${boxes.length}`;
+}
+for (const box of boxes) {
+    const key = 'dd:' + box.dataset.mark;
+    try {
+        box.checked = localStorage.getItem(key) === '1';
+    } catch {}
+    box.addEventListener('change', () => {
+        try {
+            if (box.checked) localStorage.setItem(key, '1');
+            else localStorage.removeItem(key);
+        } catch {}
+        updateReadCount();
+    });
+}
+updateReadCount();
+'''
 
 
 def code(piece):
@@ -182,6 +208,7 @@ def code(piece):
 def show(piece):
     size = f'{piece.added} dòng mới' + (f', {piece.removed} dòng bỏ' if piece.removed else '')
     head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3><div class="where">{esc(piece.path)} · {size}</div>'
+    head += f'<label class="dim"><input type="checkbox" data-mark="{esc(piece.mark)}" autocomplete="off"> Đã đọc</label>'
     if piece.stale:
         head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
     body = code(piece)
@@ -210,7 +237,9 @@ def page(found, notes, head):
     flow = ' → '.join(f'<b>{esc(s)}</b>' for s in notes.get('flow', []))
     return (f'<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{title}</title><style>{CSS}</style><main><h1>{title}</h1><div class="dim">Tính đến commit {esc(head)} · '
-            f'{sum(p.added + p.removed for p in found)} dòng thay đổi</div>' + (f'<p class="flow">{flow}</p>' if flow else '') + ''.join(out) + '</main></html>')
+            f'{sum(p.added + p.removed for p in found)} dòng thay đổi · '
+            f'<span id="read-count" aria-live="polite">đã đọc 0/{len(found)}</span></div>'
+            + (f'<p class="flow">{flow}</p>' if flow else '') + ''.join(out) + f'</main><script>{SCRIPT}</script></html>')
 
 
 def main():
