@@ -241,6 +241,26 @@ class Decoder(unittest.TestCase):
                              capture_output=True, encoding='utf-8', check=True, timeout=60)
         self.assertIn('Quy tắc thiếu test: 4', run.stdout.splitlines())
 
+    def test_the_readers_git_config_hides_no_line(self):
+        before = [(p.path, p.added, p.removed) for p in self.pieces()]
+        for key in ['diff.noprefix', 'diff.mnemonicPrefix']:
+            self.git('config', key, 'true')
+        self.assertEqual([(p.path, p.added, p.removed) for p in self.pieces()], before)
+
+    def test_a_level_that_does_not_exist_is_an_error(self):
+        for level in [5, '2']:
+            notes = {'functions': [{'path': 'src/a.rs', 'fn': 'asks', 'level': level}]}
+            with self.assertRaisesRegex(ValueError, 'level'):
+                self.pieces(notes)
+            with self.assertRaisesRegex(ValueError, 'level'):
+                self.pieces({'rules': [{'path': '*', 'level': level}]})
+
+    def test_a_comment_beside_a_brace_does_not_move_the_end_of_a_function(self):
+        self.assertEqual(dd.functions(['fn f() { // like {x}', '    a();', '}']), [('f', 1, 3)])
+        self.assertEqual(dd.functions(['fn f() {', '} // end', 'fn g() {', '}']), [('f', 1, 2), ('g', 3, 4)])
+        self.assertEqual(dd.functions(['fn f() -> u8 { 1 } // one', 'fn g() {', '}']), [('f', 1, 1), ('g', 2, 3)])
+        self.assertEqual(dd.functions(['fn f() { a("//") }', 'fn g() {', '}']), [('f', 1, 1), ('g', 2, 3)])
+
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
 

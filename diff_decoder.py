@@ -8,7 +8,7 @@ Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names on
 import argparse, fnmatch, hashlib, html, json, re, subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
-from flags import file_flags, rust_scan
+from flags import RUST, file_flags, rust_scan, tokens
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
@@ -76,7 +76,9 @@ def check_rules(repo, head, notes):
 def changes(repo, base, head):
     """[(path, new_file, added line numbers, {line number: [removed lines shown before it]})]"""
     files, left, right = [], 0, 0
-    for line in git(repo, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', f'{base}...{head}').split('\n'):
+    patch = git(repo, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff',
+                '--src-prefix=a/', '--dst-prefix=b/', '--no-textconv', '--inter-hunk-context=0', f'{base}...{head}')
+    for line in patch.split('\n'):
         # Counted, because a removed SQL comment looks like a file header.
         if left and line.startswith('-'):
             left -= 1
@@ -100,6 +102,10 @@ def changes(repo, base, head):
 
 def functions(lines):
     """[(name, first, last)], 1-based, with the comments and attributes above. A function ends at the brace under its start."""
+    code = list(lines)
+    for word, no in tokens('\n'.join(lines), RUST, keep_line_comments=True):
+        if word.startswith('//'):
+            code[no - 1] = code[no - 1][:-len(word)]
     found, i = [], 0
     while i < len(lines):
         m = FN.match(lines[i])
@@ -107,9 +113,9 @@ def functions(lines):
             i += 1
             continue
         end = i
-        if not lines[i].rstrip().endswith((';', '}')):
+        if not code[i].rstrip().endswith((';', '}')):
             pad = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-            end = next((j for j in range(i + 1, len(lines)) if lines[j].rstrip() in (pad + '}', pad + ');')), i)
+            end = next((j for j in range(i + 1, len(lines)) if code[j].rstrip() in (pad + '}', pad + ');')), i)
         first = i
         while first and lines[first - 1].lstrip().startswith(('///', '#[')):
             first -= 1
@@ -130,6 +136,11 @@ def level_of(piece, rules):
 
 
 def pieces(repo, base, head, notes):
+    rules, descriptions = notes.get('rules', []), notes.get('functions', [])
+    for entry in [*rules, *descriptions]:
+        level = entry.get('level')
+        if type(level) is not int or not 0 <= level <= 4:
+            raise ValueError(f'notes level must be an integer from 0 to 4, got {level!r}')
     found = []
     for path, new_file, added, removed in changes(repo, base, head):
         try:
@@ -166,8 +177,8 @@ def pieces(repo, base, head, notes):
         shown = json.dumps([piece.path, piece.name, [(l.kind, l.text) for l in piece.lines]])
         seen[shown] += 1
         piece.mark = hashlib.sha256(f'{shown}\n{seen[shown]}'.encode('utf-8')).hexdigest()[:16]
-        piece.level = level_of(piece, notes.get('rules', []))
-    for about in notes.get('functions', []):
+        piece.level = level_of(piece, rules)
+    for about in descriptions:
         hits = [p for p in found if (p.path, p.name) == (about['path'], about['fn'])]
         if not hits:
             raise ValueError(f'notes describe {about["path"]} · {about["fn"]}, which the diff does not touch')

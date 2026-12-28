@@ -31,8 +31,9 @@ SQL = re.compile(
 BLOCK = re.compile(r'/\*|\*/')
 
 
-def tokens(source, grammar, first=1):
-    """Yield (spelling, line) with literals intact and comments skipped."""
+def tokens(source, grammar, first=1, *, keep_line_comments=False):
+    """Yield (spelling, line) with literals intact and comments skipped by default."""
+    line_comment = '//' if grammar is RUST else '--'
     pos = 0
     while pos < len(source):
         match = grammar.match(source, pos)
@@ -46,7 +47,7 @@ def tokens(source, grammar, first=1):
                 if not depth:
                     end = mark.end()
                     break
-        elif not (word.isspace() or word.startswith('//' if grammar is RUST else '--')):
+        elif not word.isspace() and (keep_line_comments or not word.startswith(line_comment)):
             yield word, first
         first += source.count('\n', pos, end)
         pos = end
@@ -257,7 +258,7 @@ def file_flags(path, new_file, lines, added, removed, rules):
         test_file = 'tests' in parts[:-1] or path.endswith('_test.rs')
         flags, current, tests = rust_scan('\n'.join(lines), added, test_file)
         yield from flags
-        _, previous, old_tests = rust_scan('\n'.join(old), set(), test_file) if removed else ([], [], set())
+        _, previous, old_tests = rust_scan('\n'.join(old), set(), test_file) if old else ([], [], set())
         for name in sorted(old_tests - tests):
             yield Flag(None, 'test-removed', f'Đã bỏ kiểm thử {name}.')
     else:

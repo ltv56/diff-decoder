@@ -131,6 +131,11 @@ class CfgTest(unittest.TestCase):
         lines = ['#[cfg(test)]', 'impl<A, B> Fake<A, B> {', '    fn go() -> Option<(A, B)> { maybe().unwrap() }', '}']
         self.assertEqual(list(dd.file_flags('src/s.rs', True, lines, {1, 2, 3, 4}, {}, [])), [])
 
+    def test_a_commented_out_test_counts_as_removed(self):
+        lines = ['/*', '#[test]', 'fn a() {}', '*/']
+        found = dd.file_flags('src/s.rs', False, lines, {1, 4}, {}, [])
+        self.assertEqual([(f.no, f.kind) for f in found], [(None, 'test-removed')])
+
 
 if __name__ == '__main__':
     unittest.main()
