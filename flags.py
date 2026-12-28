@@ -31,8 +31,8 @@ SQL = re.compile(
 BLOCK = re.compile(r'/\*|\*/')
 
 
-def tokens(source, grammar, first=1, *, keep_line_comments=False):
-    """Yield (spelling, line) with literals intact and comments skipped by default."""
+def tokens(source, grammar, first=1):
+    """Yield (spelling, line) with literals intact and comments skipped."""
     line_comment = '//' if grammar is RUST else '--'
     pos = 0
     while pos < len(source):
@@ -47,7 +47,7 @@ def tokens(source, grammar, first=1, *, keep_line_comments=False):
                 if not depth:
                     end = mark.end()
                     break
-        elif not word.isspace() and (keep_line_comments or not word.startswith(line_comment)):
+        elif not word.isspace() and not word.startswith(line_comment):
             yield word, first
         first += source.count('\n', pos, end)
         pos = end
@@ -94,11 +94,12 @@ def scan_sql(source, first):
 
 
 def delimiters(words):
+    closes = {'(': ')', '[': ']', '{': '}'}
     ends, stack = {}, []
     for i, word in enumerate(words):
-        if word in ('(', '[', '{'):
+        if word in closes:
             stack.append(i)
-        elif word in (')', ']', '}') and stack:
+        elif stack and word == closes[words[stack[-1]]]:
             ends[stack.pop()] = i
     return ends
 

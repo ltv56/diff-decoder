@@ -261,6 +261,16 @@ class Decoder(unittest.TestCase):
         self.assertEqual(dd.functions(['fn f() -> u8 { 1 } // one', 'fn g() {', '}']), [('f', 1, 1), ('g', 2, 3)])
         self.assertEqual(dd.functions(['fn f() { a("//") }', 'fn g() {', '}']), [('f', 1, 1), ('g', 2, 3)])
 
+    def test_a_function_ends_where_its_own_body_or_signature_ends(self):
+        for text, spans in [
+            ('trait T {\n    fn a(\n        &self,\n        x: [u8; 4],\n    ) -> u8;\n\n    fn b(&self) {\n    }\n}', [('a', 2, 5), ('b', 7, 8)]),
+            ('fn a()\nwhere\n    T: X,\n{\n    let s = "\n}\n";\n}\nfn b() {}', [('a', 1, 8), ('b', 9, 9)]),
+            ('fn a() -> Buf<{ N }> {\n    x();\n}', [('a', 1, 3)]),
+            ('/*\nfn old() {\n}\n*/\nfn a() {\n}', [('a', 5, 6)]),
+            ('fn a() {\n    never closed', [('a', 1, 2)]),
+        ]:
+            self.assertEqual(dd.functions(text.split('\n')), spans, text)
+
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
 

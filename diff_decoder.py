@@ -8,9 +8,9 @@ Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names on
 import argparse, fnmatch, hashlib, html, json, re, subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
-from flags import RUST, file_flags, rust_scan, tokens
+from flags import RUST, delimiters, file_flags, rust_scan, tokens
 
-FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)')
+FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+((?:r#)?\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 
 
@@ -101,26 +101,38 @@ def changes(repo, base, head):
 
 
 def functions(lines):
-    """[(name, first, last)], 1-based, with the comments and attributes above. A function ends at the brace under its start."""
-    code = list(lines)
-    for word, no in tokens('\n'.join(lines), RUST, keep_line_comments=True):
-        if word.startswith('//'):
-            code[no - 1] = code[no - 1][:-len(word)]
-    found, i = [], 0
-    while i < len(lines):
-        m = FN.match(lines[i])
-        if not m:
-            i += 1
+    """Return 1-based function spans including the docs and attributes above."""
+    items = list(tokens('\n'.join(lines), RUST))
+    words = [word for word, _ in items]
+    ends = delimiters(words)
+    found, last = [], 0
+    for i, (word, no) in enumerate(items):
+        if no <= last or word != 'fn':
             continue
-        end = i
-        if not code[i].rstrip().endswith((';', '}')):
-            pad = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
-            end = next((j for j in range(i + 1, len(lines)) if code[j].rstrip() in (pad + '}', pad + ');')), i)
-        first = i
-        while first and lines[first - 1].lstrip().startswith(('///', '#[')):
+        match = FN.match(lines[no - 1])
+        if not match or words[i + 1:i + 2] != [match[1]]:
+            continue
+        first = no
+        while first > last + 1 and lines[first - 2].lstrip().startswith(('///', '#[')):
             first -= 1
-        found.append((m[1], first + 1, end + 1))
-        i = end + 1
+
+        j, angles = i + 2, 0
+        while j < len(words):
+            token = words[j]
+            if token == ';':
+                break
+            if token == '{' and not (angles and words[j - 1] in ('<', ',')):
+                j = ends.get(j, len(words))
+                break
+            if token in ('(', '[', '{'):
+                j = ends.get(j, len(words))
+            elif token == '<':
+                angles += 1
+            elif token == '>' and angles and words[j - 1] != '-':
+                angles -= 1
+            j += 1
+        last = items[j][1] if j < len(items) else len(lines)
+        found.append((match[1], first, last))
     return found
 
 
