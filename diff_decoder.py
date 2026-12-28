@@ -2,13 +2,13 @@
 
 python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [--out page.html] [--hashes]
 
-notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}], flags [{pattern, text, path}].
+notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}], flags [{pattern, text, path}], rules_checked [{text, test, broken_on}].
 Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names only. 0 is "nobody sorted this yet".
 """
 import argparse, fnmatch, hashlib, html, json, re, subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
-from flags import file_flags
+from flags import file_flags, rust_scan
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
@@ -55,6 +55,22 @@ def git(repo, *args):
 def lines_of(text):
     lines = [l.rstrip('\r') for l in text.split('\n')]
     return lines[:-1] if lines and lines[-1] == '' else lines
+
+
+def check_rules(repo, head, notes):
+    rules = notes.get('rules_checked', [])
+    names = set()
+    if any(rule.get('test') for rule in rules):
+        for entry in git(repo, 'ls-tree', '-rz', head).split('\0'):
+            info, _, path = entry.partition('\t')
+            if not path.endswith('.rs') or not info.startswith('100'):
+                continue
+            source = git(repo, 'cat-file', 'blob', info.split()[2])
+            _, _, tests = rust_scan(source, set(), False)
+            names.update(tests)
+            names.update(name.rsplit('::', 1)[-1] for name in tests)
+    return [dict(text=rule['text'], test=rule.get('test'), broken_on=rule.get('broken_on'),
+                 found=rule.get('test') in names) for rule in rules]
 
 
 def changes(repo, base, head):
@@ -174,6 +190,7 @@ html{color-scheme:light}:root{--bg:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
 main{max-width:1360px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
 .dim,.sum{color:var(--dim)}.flow{margin:20px 0 0}.flow b{font-weight:600}
+.rules{margin-top:20px;text-align:left}.rules th,.rules td{padding:6px 12px 6px 0}.rules td{font-weight:normal}.missing{color:#a51e24}
 .level-index{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:20px}.level-index a{color:inherit;text-underline-offset:3px}
 section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{display:flex;gap:12px;align-items:baseline}
 .head .n{margin-left:auto;color:var(--dim);white-space:nowrap}
@@ -236,7 +253,21 @@ def show(piece):
     return f'<div class="fn">{head}<div class="two"><div class="say"><table>{rows}</table>{note}</div><div>{body}</div></div></div>'
 
 
-def page(found, notes, head):
+def rules_table(rules):
+    if not rules:
+        return ''
+    rows = []
+    for rule in rules:
+        test = esc(rule['test'] or '')
+        if not rule['found']:
+            test += '<div class="missing">Test không có trong repo</div>'
+        tried = esc(rule['broken_on']) if rule['broken_on'] else '<span class="dim">chưa phá thử</span>'
+        rows.append(f'<tr><td>{esc(rule["text"])}</td><td>{test}</td><td>{tried}</td></tr>')
+    return ('<table class="rules"><thead><tr><th>Quy tắc</th><th>Test</th><th>Lần phá thử gần nhất</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
+
+
+def page(found, notes, head, rules=()):
     out = []
     links = []
     for level, title, why in LEVELS:
@@ -259,7 +290,8 @@ def page(found, notes, head):
             f'<title>{title}</title><style>{CSS}</style><main><h1>{title}</h1><div class="dim">Tính đến commit {esc(head)} · '
             f'{sum(p.added + p.removed for p in found)} dòng thay đổi · '
             f'<span id="read-count" aria-live="polite">đã đọc 0/{len(found)}</span></div>'
-            + (f'<p class="flow">{flow}</p>' if flow else '') + index + ''.join(out) + f'</main><script>{SCRIPT}</script></html>')
+            + (f'<p class="flow">{flow}</p>' if flow else '') + index + rules_table(rules) + ''.join(out)
+            + f'</main><script>{SCRIPT}</script></html>')
 
 
 def main():
@@ -280,12 +312,14 @@ def main():
         for piece in found:
             print(piece.hash, piece.path, piece.name, sep='\t')
         return
+    rules = check_rules(args.repo, args.head, notes)
     with open(args.out, 'w', encoding='utf-8', newline='\n') as f:
-        f.write(page(found, notes, git(args.repo, 'rev-parse', '--short', args.head).strip()))
+        f.write(page(found, notes, git(args.repo, 'rev-parse', '--short', args.head).strip(), rules))
     for level, title, _ in LEVELS:
         mine = [p for p in found if p.level == level]
         print(f'{title}: {len(mine)} pieces, {sum(p.added + p.removed for p in mine)} lines')
     print(f'Cờ đỏ: {sum(len(p.flags) for p in found)}')
+    print(f'Quy tắc thiếu test: {sum(not rule["found"] for rule in rules)}')
 
 
 if __name__ == '__main__':

@@ -14,7 +14,8 @@ python diff_decoder.py <repo> --base main --notes notes.json --out page.html
 {
   "rules": [{"path": "tests/*", "level": 4}, {"path": "src/ui/*", "level": 3, "unless": "fetch\\("}],
   "functions": [{"path": "src/api.rs", "fn": "update", "level": 1, "say": ["not signed in → refused"], "note": "The owner is checked in SQL."}],
-  "flags": [{"pattern": "println!", "path": "src/*.rs", "text": "Kiểm tra dữ liệu ghi ra màn hình."}]
+  "flags": [{"pattern": "println!", "path": "src/*.rs", "text": "Kiểm tra dữ liệu ghi ra màn hình."}],
+  "rules_checked": [{"text": "Only the owner can edit.", "test": "tests::owner_only", "broken_on": "2026-01-02, removed the owner check"}]
 }
 ```
 
@@ -26,6 +27,10 @@ Run `python diff_decoder.py <repo> --base main --hashes` to print the hash, path
 Copy the hash into the optional `hash` field of a `functions` entry. If the code changes, the page marks the description as old and shows the code.
 
 Use the checkbox to mark a piece as read. Your browser remembers the check until the code shown in that piece changes.
+
+Each optional `rules_checked` entry pairs a rule with a Rust test name, optionally qualified by its enclosing modules in the file.
+The table checks all Rust files at `--head`. A match only means the test exists. It may fail or never run, and an `#[ignore]` test still counts.
+Use `broken_on` to record the commit or date and what you removed to see the test fail. Omit it or use `null` if you have never tried.
 
 ## Red flags
 

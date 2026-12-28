@@ -1,4 +1,4 @@
-import os, re, subprocess, sys, tempfile, unittest
+import json, os, re, subprocess, sys, tempfile, unittest
 
 import diff_decoder as dd
 
@@ -205,6 +205,41 @@ class Decoder(unittest.TestCase):
             mine = [p for p in found if p.level == level]
             self.assertIn(f'{len(mine)} mục · {sum(p.added + p.removed for p in mine)} dòng', text)
             self.assertIn(f'<section id="{anchor}"', out)
+
+    def rules(self):
+        self.write('src/rules.rs', '// fn only_in_a_comment() {}\nfn not_a_test() {}\n#[cfg(test)]\nmod tests {\n'
+                                   '    #[test]\n    fn owner_only() {}\n    #[tokio::test]\n    async fn saved_twice() {}\n}\n')
+        self.commit()
+        names = ['owner_only', 'tests::saved_twice', 'only_in_a_comment', 'not_a_test', 'other::owner_only']
+        entries = [{'text': f'rule {n}', 'test': n, 'broken_on': '2026-01-02, dropped the <owner> check'} for n in names]
+        entries.append({'text': 'never tried', 'test': 'owner_only', 'broken_on': None})
+        return {'rules_checked': entries + [{'text': 'no test named'}]}
+
+    def test_a_rule_needs_a_test_that_is_in_the_repository(self):
+        notes = self.rules()
+        checked = dd.check_rules(self.dir.name, 'work', notes)
+        self.assertEqual([r['found'] for r in checked], [True, True, False, False, False, True, False])
+        self.assertFalse(any(r['found'] for r in dd.check_rules(self.dir.name, 'main', notes)))
+
+    def test_the_page_has_a_table_of_rules(self):
+        checked = dd.check_rules(self.dir.name, 'work', self.rules())
+        out = dd.page(self.pieces(), {}, 'work', checked)
+        top = out[:out.index('<section')]
+        self.assertIn('rule owner_only', top)
+        self.assertIn('dropped the &lt;owner&gt; check', top)
+        self.assertEqual(top.count('Test không có trong repo'), 4)
+        self.assertEqual(top.count('class="missing"'), 4)  # an untried rule is a reminder, not an error
+        self.assertEqual(top.count('chưa phá thử'), 2)
+        self.assertNotIn('<table', dd.page([], {}, 'work'))
+
+    def test_the_command_counts_the_rules_without_a_test(self):
+        notes = os.path.join(self.dir.name, '.git', 'notes.json')
+        with open(notes, 'w', encoding='utf-8') as f:
+            json.dump(self.rules(), f)
+        run = subprocess.run([sys.executable, '-B', dd.__file__, self.dir.name, '--head', 'work', '--notes', notes,
+                              '--out', os.path.join(self.dir.name, '.git', 'page.html')],
+                             capture_output=True, encoding='utf-8', check=True, timeout=60)
+        self.assertIn('Quy tắc thiếu test: 4', run.stdout.splitlines())
 
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
