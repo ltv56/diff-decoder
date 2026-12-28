@@ -2,12 +2,13 @@
 
 python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [--out page.html] [--hashes]
 
-notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}].
+notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}], flags [{pattern, text, path}].
 Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names only. 0 is "nobody sorted this yet".
 """
 import argparse, fnmatch, hashlib, html, json, re, subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
+from flags import file_flags
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
@@ -33,6 +34,7 @@ class Piece:
     hash: str = ''
     stale: bool = False
     mark: str = ''
+    flags: list = field(default_factory=list)
 
     @property
     def added(self):
@@ -125,14 +127,20 @@ def pieces(repo, base, head, notes):
         for no, line in enumerate(text, 1):
             name = spans[owner[no]][0] if no in owner else ''
             hashes[name].update((line + '\n').encode('utf-8'))
-        touched = {owner[no] for no in [*added, *removed] if no in owner}
+        flags = list(file_flags(path, new_file, text, added, removed, notes.get('flags', [])))
+        flagged = {f.no for f in flags if f.no is not None}
+        touched = {owner[no] for no in added | removed.keys() | flagged if no in owner}
         rest = Piece(path, '', new_file)
         parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
         for no in range(1, len(text) + 2):
             piece = parts.get(owner.get(no), rest)
             piece.lines += [Line(None, '-', t) for t in removed.get(no, [])]
-            if no <= len(text) and (no in added or piece is not rest):
+            if no <= len(text) and (no in added or no in flagged or piece is not rest):
                 piece.lines.append(Line(no, '+' if no in added else ' ', text[no - 1]))
+        file_piece = rest if rest.lines or not parts else next(iter(parts.values()))
+        for flag in flags:
+            piece = parts.get(owner.get(flag.no), rest) if flag.no is not None else file_piece
+            piece.flags.append(flag)
         for piece in [rest, *parts.values()]:
             if piece.lines or not (added or removed):
                 piece.hash = hashes[piece.name].hexdigest()[:12]
@@ -175,6 +183,7 @@ td+td{padding-left:14px;font-weight:600}.note{margin:12px 0 0;color:var(--mark)}
 pre{margin:0;padding:8px 0;background:var(--soft);border-radius:8px;overflow:auto;max-height:560px;font:12.5px/1.6 Consolas,ui-monospace,monospace}
 pre span{display:block;min-width:max-content;padding-right:12px}pre i{display:inline-block;width:52px;padding-right:12px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
 .add{background:var(--add)}.del{background:var(--del)}summary{cursor:pointer;color:var(--dim)}details>pre{margin-top:8px}.fn details{margin-top:6px}
+.flags{color:#a51e24;margin:8px 0}.flags ul{margin:0;padding-left:22px}.flagged{box-shadow:inset 3px 0 #b4232b;background:#ffe2df}
 '''
 SCRIPT = '''
 const boxes = Array.from(document.querySelectorAll('input[data-mark]'));
@@ -202,7 +211,8 @@ updateReadCount();
 def code(piece):
     # In a new file every line is new: colouring them all would say nothing.
     kinds = {'+': '' if piece.new_file else 'add', '-': 'del', ' ': ''}
-    return '<pre>' + ''.join(f'<span class="{kinds[l.kind]}"><i>{l.no or "−"}</i>{esc(l.text) or " "}</span>' for l in piece.lines) + '</pre>'
+    flagged = {flag.no for flag in piece.flags if flag.no is not None}
+    return '<pre>' + ''.join(f'<span class="{"flagged" if l.no in flagged else kinds[l.kind]}"><i>{l.no or "−"}</i>{esc(l.text) or " "}</span>' for l in piece.lines) + '</pre>'
 
 
 def show(piece):
@@ -212,7 +222,11 @@ def show(piece):
     if piece.stale:
         head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
     body = code(piece)
-    if piece.level != 1 and not piece.stale:
+    if piece.flags:
+        rows = ''.join(f'<li>{f"Dòng {f.no}" if f.no else "Cả tệp"} · {esc(f.text)}</li>'
+                       for f in sorted(piece.flags, key=lambda f: f.no or 0))
+        body = f'<div><div class="flags"><b>Cờ đỏ</b><ul>{rows}</ul></div>{body}</div>'
+    elif piece.level != 1 and not piece.stale:
         body = f'<details><summary>Xem code</summary>{body}</details>'
     if not piece.say:
         return f'<div class="fn">{head}<div class="two" style="grid-template-columns:1fr">{body}</div></div>'
@@ -228,7 +242,7 @@ def page(found, notes, head):
         if not mine:
             continue
         body = ''.join(map(show, mine))
-        if level >= 3 and not any(p.stale for p in mine):
+        if level >= 3 and not any(p.stale or p.flags for p in mine):
             body = f'<details><summary>Mở {len(mine)} mục</summary>{body}</details>'
         count = sum(p.added + p.removed for p in mine)
         out.append(f'<section><div class="head{" warn" if level == 0 else ""}"><h2>{title}</h2><span class="n">{len(mine)} mục · {count} dòng</span></div>'
@@ -265,6 +279,7 @@ def main():
     for level, title, _ in LEVELS:
         mine = [p for p in found if p.level == level]
         print(f'{title}: {len(mine)} pieces, {sum(p.added + p.removed for p in mine)} lines')
+    print(f'Cờ đỏ: {sum(len(p.flags) for p in found)}')
 
 
 if __name__ == '__main__':
