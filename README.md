@@ -23,6 +23,10 @@ Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 test nam
 The index at the top links to each non-empty level and shows its item and changed-line counts.
 Functions are recognised in Rust files; other files are shown as one piece.
 
+Each changed Rust function lists the changed functions it calls and those that call it.
+The tool matches names only, so it can link to the wrong function or miss a call.
+When several changed functions share a name, the page shows the name without a link.
+
 Run `python diff_decoder.py <repo> --base main --hashes` to print the hash, path and function name for each piece, separated by tabs. This writes no page.
 Copy the hash into the optional `hash` field of a `functions` entry. If the code changes, the page marks the description as old and shows the code.
 

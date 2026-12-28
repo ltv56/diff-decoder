@@ -5,8 +5,8 @@ python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [
 notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}], flags [{pattern, text, path}], rules_checked [{text, test, broken_on}].
 Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names only. 0 is "nobody sorted this yet".
 """
-import argparse, fnmatch, hashlib, html, json, re, subprocess
-from collections import defaultdict
+import argparse, fnmatch, hashlib, html, io, json, re, subprocess
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from flags import Flag, RUST, delimiters, file_flags, rust_scan, tokens
 
@@ -25,6 +25,13 @@ class Line:
     text: str
 
 
+@dataclass(frozen=True)
+class Call:
+    name: str
+    mark: str | None
+    sure: bool
+
+
 @dataclass
 class Piece:
     """One function, or what changed in a file outside its functions (name '')."""
@@ -39,6 +46,8 @@ class Piece:
     stale: bool = False
     mark: str = ''
     flags: list[Flag] = field(default_factory=list)
+    calls: list[Call] = field(default_factory=list)
+    called_by: list[Call] = field(default_factory=list)
 
     @property
     def added(self):
@@ -49,11 +58,15 @@ class Piece:
         return sum(l.kind == '-' for l in self.lines)
 
 
-def git(repo, *args):
-    out = subprocess.run(['git', '-c', 'core.quotepath=false', *args], cwd=repo, capture_output=True, timeout=60)
+def git_bytes(repo, *args, data=None):
+    out = subprocess.run(['git', '-c', 'core.quotepath=false', *args], cwd=repo, input=data, capture_output=True, timeout=60)
     if out.returncode:
         raise ValueError(out.stderr.decode('utf-8', 'replace').strip())
-    return out.stdout.decode('utf-8', 'replace')
+    return out.stdout
+
+
+def git(repo, *args):
+    return git_bytes(repo, *args).decode('utf-8', 'replace')
 
 
 def lines_of(text):
@@ -61,15 +74,33 @@ def lines_of(text):
     return lines[:-1] if lines and lines[-1] == '' else lines
 
 
-def check_rules(repo, head, notes):
+def rust_sources(repo, head):
+    blobs = {}
+    for entry in git(repo, 'ls-tree', '-rz', head).split('\0'):
+        info, _, path = entry.partition('\t')
+        if path.endswith('.rs') and info.startswith('100'):
+            blobs[path] = info.split()[2]
+    if not blobs:
+        return {}
+    data = ''.join(oid + '\n' for oid in blobs.values()).encode('ascii')
+    batch = io.BytesIO(git_bytes(repo, 'cat-file', '--batch', data=data))
+    sources = {}
+    for path, oid in blobs.items():
+        header = batch.readline().split()
+        if len(header) != 3 or header[:2] != [oid.encode('ascii'), b'blob']:
+            raise ValueError(f'Cannot read Rust source at {head}:{path}')
+        sources[path] = batch.read(int(header[2])).decode('utf-8', 'replace')
+        batch.read(1)  # newline after the blob
+    return sources
+
+
+def check_rules(repo, head, notes, sources=None):
     rules = notes.get('rules_checked', [])
     names = set()
     if any(rule.get('test') for rule in rules):
-        for entry in git(repo, 'ls-tree', '-rz', head).split('\0'):
-            info, _, path = entry.partition('\t')
-            if not path.endswith('.rs') or not info.startswith('100'):
-                continue
-            source = git(repo, 'cat-file', 'blob', info.split()[2])
+        if sources is None:
+            sources = rust_sources(repo, head)
+        for source in sources.values():
             _, _, tests = rust_scan(source, set(), False)
             names.update(tests)
             names.update(name.rsplit('::', 1)[-1] for name in tests)
@@ -151,7 +182,50 @@ def level_of(piece, rules):
     return 0 if piece.new_file else 1
 
 
-def pieces(repo, base, head, notes):
+def link_calls(found, sources):
+    by_name = defaultdict(list)
+    for piece in found:
+        if piece.name:
+            by_name[piece.name].append(piece)
+    if len(by_name) < 2:
+        return
+
+    definitions = Counter()
+    for source in sources.values():
+        previous = ''
+        for word, _ in tokens(source, RUST):
+            if previous == 'fn' and word in by_name:
+                definitions[word] += 1
+            previous = word
+
+    for caller in found:
+        if not caller.name:
+            continue
+        source = '\n'.join(line.text for line in caller.lines if line.kind != '-')
+        words = [word for word, _ in tokens(source, RUST)]
+        direct = {}
+        for i, name in enumerate(words[:-1]):
+            if name not in by_name or name == caller.name or words[i + 1] != '(' or words[i - 1] == 'fn':
+                continue
+            if words[i - 2:i] == [':', ':']:
+                bare_or_self = words[i - 3] == 'Self'
+            elif words[i - 1] == '.':
+                bare_or_self = words[i - 2] in ('self', '.')
+            else:
+                bare_or_self = True
+            direct[name] = direct.get(name, False) or bare_or_self
+        for name, bare_or_self in direct.items():
+            targets = by_name[name]
+            if len(targets) != 1:
+                caller.calls.append(Call(name, None, False))
+                continue
+            target = targets[0]
+            sure = bare_or_self and definitions[name] == 1
+            caller.calls.append(Call(name, target.mark, sure))
+            target.called_by.append(Call(caller.name, caller.mark, sure))
+
+
+def pieces(repo, base, head, notes, sources=None):
     rules, descriptions = notes.get('rules', []), notes.get('functions', [])
     for entry in [*rules, *descriptions]:
         level = entry.get('level')
@@ -159,8 +233,11 @@ def pieces(repo, base, head, notes):
             raise ValueError(f'notes level must be an integer from 0 to 4, got {level!r}')
     found = []
     for path, new_file, added, removed in changes(repo, base, head):
+        if path.endswith('.rs') and sources is None:
+            sources = rust_sources(repo, head)
         try:
-            text = lines_of(git(repo, 'show', f'{head}:{path}'))
+            source = sources[path] if sources and path in sources else git(repo, 'show', f'{head}:{path}')
+            text = lines_of(source)
         except ValueError:
             text = []  # the file was deleted
         spans = functions(text) if path.endswith('.rs') else []
@@ -201,6 +278,7 @@ def pieces(repo, base, head, notes):
         for piece in hits:
             piece.level, piece.say, piece.note = about['level'], about.get('say', []), about.get('note', '')
             piece.stale = 'hash' in about and about['hash'] != piece.hash
+    link_calls(found, sources or {})
     return found
 
 
@@ -222,6 +300,7 @@ main{max-width:1360px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;mar
 section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{display:flex;gap:12px;align-items:baseline}
 .head .n{margin-left:auto;color:var(--dim);white-space:nowrap}
 .warn h2{color:var(--mark)}.fn{margin-top:26px}.fn h3{font-size:16px;margin:0;font-weight:600}.where{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+.where a{color:inherit;text-underline-offset:2px}
 .two{display:grid;gap:20px;margin-top:10px}@media(min-width:1000px){.two{grid-template-columns:minmax(300px,5fr) 8fr}.say{position:sticky;top:16px;align-self:start}}
 .two>*{min-width:0}table{border-collapse:collapse;width:100%}td{vertical-align:top;padding:6px 0;border-bottom:1px solid var(--line)}
 td+td{padding-left:14px;font-weight:600}.note{margin:12px 0 0;color:var(--mark)}
@@ -250,6 +329,16 @@ for (const box of boxes) {
     });
 }
 updateReadCount();
+function revealTarget() {
+    const target = document.getElementById(location.hash.slice(1));
+    if (!target) return;
+    for (let parent = target.parentElement; parent; parent = parent.parentElement) {
+        if (parent.tagName === 'DETAILS') parent.open = true;
+    }
+    target.scrollIntoView();
+}
+window.addEventListener('hashchange', revealTarget);
+if (location.hash) revealTarget();
 '''
 
 
@@ -272,9 +361,25 @@ def flag_rows(flags):
     return ''.join(rows)
 
 
+def call_line(label, calls):
+    if not calls:
+        return ''
+    names = []
+    for call in calls:
+        name = esc(call.name)
+        if call.mark is not None:
+            name = f'<a href="#fn-{esc(call.mark)}">{name}</a>'
+        names.append(name if call.sure else name + ' (không chắc)')
+    line = f'<div class="where">{label}: {", ".join(names[:8])}'
+    if len(names) > 8:
+        line += f'<details><summary>Xem thêm {len(names) - 8}</summary>{", ".join(names[8:])}</details>'
+    return line + '</div>'
+
+
 def show(piece):
     size = f'{piece.added} dòng mới' + (f', {piece.removed} dòng bỏ' if piece.removed else '')
     head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3><div class="where">{esc(piece.path)} · {size}</div>'
+    head += call_line('Gọi tới', piece.calls) + call_line('Được gọi từ', piece.called_by)
     head += f'<label class="dim"><input type="checkbox" data-mark="{esc(piece.mark)}" autocomplete="off"> Đã đọc</label>'
     if piece.stale:
         head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
@@ -284,11 +389,12 @@ def show(piece):
         body = f'<div><div class="flags"><b>Cờ đỏ</b><ul>{rows}</ul></div>{body}</div>'
     elif piece.level != 1 and not piece.stale:
         body = f'<details><summary>Xem code</summary>{body}</details>'
+    start = f'<div class="fn" id="fn-{esc(piece.mark)}">{head}'
     if not piece.say:
-        return f'<div class="fn">{head}<div class="two" style="grid-template-columns:1fr">{body}</div></div>'
+        return f'{start}<div class="two" style="grid-template-columns:1fr">{body}</div></div>'
     rows = ''.join('<tr>' + ''.join(f'<td>{esc(part.strip())}</td>' for part in line.split('→', 1)) + '</tr>' for line in piece.say)
     note = f'<p class="note"><b>Để ý:</b> {esc(piece.note)}</p>' if piece.note else ''
-    return f'<div class="fn">{head}<div class="two"><div class="say"><table>{rows}</table>{note}</div><div>{body}</div></div></div>'
+    return f'{start}<div class="two"><div class="say"><table>{rows}</table>{note}</div><div>{body}</div></div></div>'
 
 
 def rules_table(rules):
@@ -346,12 +452,13 @@ def main():
     if args.notes:
         with open(args.notes, encoding='utf-8') as f:
             notes = json.load(f)
-    found = pieces(args.repo, args.base, args.head, notes)
+    sources = rust_sources(args.repo, args.head)
+    found = pieces(args.repo, args.base, args.head, notes, sources)
     if args.hashes:
         for piece in found:
             print(piece.hash, piece.path, piece.name, sep='\t')
         return
-    rules = check_rules(args.repo, args.head, notes)
+    rules = check_rules(args.repo, args.head, notes, sources)
     with open(args.out, 'w', encoding='utf-8', newline='\n') as f:
         f.write(page(found, notes, git(args.repo, 'rev-parse', '--short', args.head).strip(), rules))
     for level, title, _ in LEVELS:
