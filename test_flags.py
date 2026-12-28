@@ -156,7 +156,7 @@ class Noise(unittest.TestCase):
         shown = dd.show(self.piece('f', (2, 'unsafe', 'uses unsafe'), (3, 'unsafe', 'uses unsafe'), (4, 'unsafe', 'uses unsafe')))
         self.assertEqual(shown.count('uses unsafe'), 1)
         self.assertIn('Dòng 2, 3, 4 · uses unsafe', shown)
-        self.assertEqual(shown.count('class="flagged"'), 3)
+        self.assertEqual(shown.count('class="add flagged"'), 3)
 
     def test_sql_flags_come_before_panics_and_unsafe(self):
         noisy = self.piece('noisy', (1, 'unsafe', 'U'), (2, 'panic', 'P'))

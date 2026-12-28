@@ -271,6 +271,15 @@ class Decoder(unittest.TestCase):
         ]:
             self.assertEqual(dd.functions(text.split('\n')), spans, text)
 
+    def test_added_lines_are_green_and_removed_lines_red_in_every_file(self):
+        new = dd.show(self.find('tests/new.rs', 'n'))
+        self.assertEqual(new.count('class="add"'), 3)
+        kept = dd.show(self.find('src/a.rs', 'kept'))
+        self.assertEqual((kept.count('class="add"'), kept.count('class="del"')), (1, 1))
+        css = dd.page([], {}, 'h')
+        self.assertIn('.add::before{content:"+"', css)
+        self.assertIn('.del::before{content:"−"', css)
+
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
 

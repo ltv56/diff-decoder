@@ -291,7 +291,7 @@ LEVELS = [
     (4, 'Đọc tên test', 'Test mới. Tên test nói app hứa điều gì.'),
 ]
 CSS = '''
-html{color-scheme:light}:root{--bg:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e7;--soft:#f6f6f7;--add:#e7f6ec;--del:#fdecec;--mark:#b25000}
+html{color-scheme:light}:root{--bg:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e7;--soft:#f6f6f7;--add:#dff4e5;--del:#fce5e5;--mark:#b25000}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
 main{max-width:1360px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
 .dim,.sum{color:var(--dim)}.flow{margin:20px 0 0}.flow b{font-weight:600}
@@ -305,9 +305,12 @@ section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{
 .two>*{min-width:0}table{border-collapse:collapse;width:100%}td{vertical-align:top;padding:6px 0;border-bottom:1px solid var(--line)}
 td+td{padding-left:14px;font-weight:600}.note{margin:12px 0 0;color:var(--mark)}
 pre{margin:0;padding:8px 0;background:var(--soft);border-radius:8px;overflow:auto;max-height:560px;font:12.5px/1.6 Consolas,ui-monospace,monospace}
-pre span{display:block;min-width:max-content;padding-right:12px}pre i{display:inline-block;width:52px;padding-right:12px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
-.add{background:var(--add)}.del{background:var(--del)}summary{cursor:pointer;color:var(--dim)}details>pre{margin-top:8px}.fn details{margin-top:6px}
-.flags{color:#a51e24;margin:8px 0}.flags ul{margin:0;padding-left:22px}.flagged{box-shadow:inset 3px 0 #b4232b;background:#ffe2df}
+pre span{position:relative;display:block;min-width:max-content;padding-right:12px}pre i{display:inline-block;width:60px;padding-right:20px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
+.add{background:var(--add)}.del{background:var(--del)}
+.add::before{content:"+";color:#17632d}.del::before{content:"−";color:#a51e24}
+.add::before,.del::before{position:absolute;top:0;left:45px;user-select:none}
+summary{cursor:pointer;color:var(--dim)}details>pre{margin-top:8px}.fn details{margin-top:6px}
+.flags{color:#a51e24;margin:8px 0}.flags ul{margin:0;padding-left:22px}.flagged{box-shadow:inset 3px 0 #b4232b;background:#ffedbf}
 '''
 SCRIPT = '''
 const boxes = Array.from(document.querySelectorAll('input[data-mark]'));
@@ -343,10 +346,15 @@ if (location.hash) revealTarget();
 
 
 def code(piece):
-    # In a new file every line is new: colouring them all would say nothing.
-    kinds = {'+': '' if piece.new_file else 'add', '-': 'del', ' ': ''}
+    kinds = {'+': 'add', '-': 'del', ' ': ''}
     flagged = {flag.no for flag in piece.flags if flag.no is not None}
-    return '<pre>' + ''.join(f'<span class="{"flagged" if l.no in flagged else kinds[l.kind]}"><i>{l.no or "−"}</i>{esc(l.text) or " "}</span>' for l in piece.lines) + '</pre>'
+    rows = []
+    for line in piece.lines:
+        kind = kinds[line.kind]
+        if line.no in flagged:
+            kind = f'{kind} flagged'.strip()
+        rows.append(f'<span class="{kind}"><i>{line.no or ""}</i>{esc(line.text) or " "}</span>')
+    return '<pre>' + ''.join(rows) + '</pre>'
 
 
 def flag_rows(flags):
