@@ -1,3 +1,23 @@
 # diff-decoder
 
 Turns a git diff into one page you can actually read: cut by function, sorted by risk, with plain-language notes beside the real code.
+
+## Use
+
+```
+python diff_decoder.py <repo> --base main --notes notes.json --out page.html
+```
+
+`notes.json` is optional. It says which paths belong to which level and describes functions in plain language:
+
+```json
+{
+  "rules": [{"path": "tests/*", "level": 4}, {"path": "src/ui/*", "level": 3, "unless": "fetch\\("}],
+  "functions": [{"path": "src/api.rs", "fn": "update", "level": 1, "say": ["not signed in → refused"], "note": "The owner is checked in SQL."}]
+}
+```
+
+Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 test names only. What no rule covers is shown first.
+Functions are recognised in Rust files; other files are shown as one piece.
+
+Python 3.12, no packages. Tests: `python -B -m unittest`.

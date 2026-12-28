@@ -1,0 +1,114 @@
+import os, subprocess, tempfile, unittest
+
+import diff_decoder as dd
+
+OLD = '''use a::b;
+
+pub fn kept(x: u32) -> u32 {
+    x + 1
+}
+
+pub fn gone() {
+    old();
+}
+'''
+NEW = '''use a::b;
+use c::d;
+
+pub fn kept(x: u32) -> u32 {
+    x + 2
+}
+
+impl Thing {
+    fn asks(&self) {
+        self.call(|| {
+            1
+        });
+    }
+
+    fn draws(&self) -> &str { "}" }
+}
+'''
+
+
+class Decoder(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.git('init', '-q', '-b', 'main')
+        self.write('src/a.rs', OLD)
+        self.write('tests/old.rs', 'fn t() {\n    ok();\n}\n')
+        self.commit()
+        self.git('checkout', '-q', '-b', 'work')
+        self.write('src/a.rs', NEW)
+        self.write('src/đặt lịch.sql', 'SELECT 1;\nSELECT 2;')
+        self.write('tests/old.rs', 'fn t() {\n}\n')
+        self.write('tests/new.rs', 'fn n() {\n    ok();\n}\n')
+        self.commit()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def git(self, *args):
+        subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.autocrlf=false', *args],
+                       cwd=self.dir.name, check=True, capture_output=True)
+
+    def write(self, path, text):
+        path = os.path.join(self.dir.name, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+
+    def commit(self):
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'x')
+
+    def pieces(self, notes=None):
+        return dd.pieces(self.dir.name, 'main', 'work', notes or {})
+
+    def find(self, path, name, notes=None):
+        return next(p for p in self.pieces(notes) if p.path == path and p.name == name)
+
+    def test_every_changed_line_is_in_exactly_one_piece(self):
+        out = subprocess.run(['git', 'diff', '--numstat', 'main...work'], cwd=self.dir.name, capture_output=True, text=True).stdout
+        added = sum(int(l.split('\t')[0]) for l in out.splitlines())
+        removed = sum(int(l.split('\t')[1]) for l in out.splitlines())
+        found = self.pieces()
+        self.assertEqual((sum(p.added for p in found), sum(p.removed for p in found)), (added, removed))
+        shown = [l.kind for p in found for l in p.lines]
+        self.assertEqual((shown.count('+'), shown.count('-')), (added, removed))
+
+    def test_a_function_is_shown_whole_with_real_line_numbers(self):
+        kept = self.find('src/a.rs', 'kept')
+        self.assertEqual([(l.no, l.kind) for l in kept.lines], [(4, ' '), (None, '-'), (5, '+'), (6, ' ')])
+        self.assertEqual(self.find('src/a.rs', 'asks').lines[-1].no, 13)
+
+    def test_a_brace_in_a_string_does_not_end_the_function_early(self):
+        self.assertEqual(len(self.find('src/a.rs', 'draws').lines), 1)
+
+    def test_levels(self):
+        notes = {'rules': [{'path': 'tests/*', 'level': 4}, {'path': 'src/a.rs', 'level': 3, 'unless': r'\.call\('}]}
+        self.assertEqual(self.find('tests/new.rs', 'n', notes).level, 4)
+        self.assertEqual(self.find('src/a.rs', 'draws', notes).level, 3)
+        # asks the server and nobody described it
+        self.assertEqual(self.find('src/a.rs', 'asks', notes).level, 0)
+        self.assertEqual(self.find('src/đặt lịch.sql', '', notes).level, 0)
+        # a file that was there before and no rule names; a test that was there before
+        self.assertEqual(self.find('src/a.rs', 'kept').level, 1)
+        self.assertEqual(self.find('tests/old.rs', 't', notes).level, 1)
+
+    def test_a_described_function_takes_its_level_and_text(self):
+        notes = {'rules': [{'path': 'src/a.rs', 'level': 3, 'unless': r'\.call\('}],
+                 'functions': [{'path': 'src/a.rs', 'fn': 'asks', 'level': 2, 'say': ['a → b']}]}
+        piece = self.find('src/a.rs', 'asks', notes)
+        self.assertEqual((piece.level, piece.say), (2, ['a → b']))
+
+    def test_a_description_of_nothing_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, 'missing_fn'):
+            self.pieces({'functions': [{'path': 'src/a.rs', 'fn': 'missing_fn', 'level': 2, 'say': []}]})
+
+    def test_the_page_escapes_code(self):
+        self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
+
+
+if __name__ == '__main__':
+    unittest.main()

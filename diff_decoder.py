@@ -1,0 +1,224 @@
+"""Turns a branch's diff into one page to read, ordered by risk and cut by function.
+
+python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [--out page.html]
+
+notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note}].
+Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names only. 0 is "nobody sorted this yet".
+"""
+import argparse, fnmatch, html, json, re, subprocess
+from dataclasses import dataclass, field
+
+FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)')
+HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+
+
+@dataclass
+class Line:
+    no: int | None
+    kind: str  # '+', '-' or ' '
+    text: str
+
+
+@dataclass
+class Piece:
+    """One function, or what changed in a file outside its functions (name '')."""
+    path: str
+    name: str
+    new_file: bool
+    lines: list = field(default_factory=list)
+    level: int = 0
+    say: list = field(default_factory=list)
+    note: str = ''
+
+    @property
+    def added(self):
+        return sum(l.kind == '+' for l in self.lines)
+
+    @property
+    def removed(self):
+        return sum(l.kind == '-' for l in self.lines)
+
+
+def git(repo, *args):
+    out = subprocess.run(['git', '-c', 'core.quotepath=false', *args], cwd=repo, capture_output=True, timeout=60)
+    if out.returncode:
+        raise ValueError(out.stderr.decode('utf-8', 'replace').strip())
+    return out.stdout.decode('utf-8', 'replace')
+
+
+def lines_of(text):
+    lines = [l.rstrip('\r') for l in text.split('\n')]
+    return lines[:-1] if lines and lines[-1] == '' else lines
+
+
+def changes(repo, base, head):
+    """[(path, new_file, added line numbers, {line number: [removed lines shown before it]})]"""
+    files, left, right = [], 0, 0
+    for line in git(repo, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', f'{base}...{head}').split('\n'):
+        # Counted, because a removed SQL comment looks like a file header.
+        if left and line.startswith('-'):
+            left -= 1
+            files[-1][3].setdefault(at, []).append(line[1:].rstrip('\r'))
+        elif right and line.startswith('+'):
+            right -= 1
+            files[-1][2].add(no)
+            no += 1
+        elif line.startswith('diff --git '):
+            files.append([line.rsplit(' b/', 1)[-1], False, set(), {}])
+        elif line.startswith('new file'):
+            files[-1][1] = True
+        elif line.startswith(('--- a/', '+++ b/')):
+            files[-1][0] = line[6:].rstrip('\t')
+        elif m := HUNK.match(line):
+            left, right = (int(n) if n is not None else 1 for n in (m[2], m[4]))
+            no = int(m[3])
+            at = no if right else no + 1
+    return files
+
+
+def functions(lines):
+    """[(name, first, last)], 1-based, with the comments and attributes above. A function ends at the brace under its start."""
+    found, i = [], 0
+    while i < len(lines):
+        m = FN.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        end = i
+        if not lines[i].rstrip().endswith((';', '}')):
+            pad = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
+            end = next((j for j in range(i + 1, len(lines)) if lines[j].rstrip() in (pad + '}', pad + ');')), i)
+        first = i
+        while first and lines[first - 1].lstrip().startswith(('///', '#[')):
+            first -= 1
+        found.append((m[1], first + 1, end + 1))
+        i = end + 1
+    return found
+
+
+def level_of(piece, rules):
+    for rule in rules:
+        if fnmatch.fnmatch(piece.path, rule['path']):
+            if rule['level'] == 4 and not piece.new_file:
+                return 1  # a test that was there before has changed
+            if rule.get('unless') and re.search(rule['unless'], '\n'.join(l.text for l in piece.lines)):
+                return 0
+            return rule['level']
+    return 0 if piece.new_file else 1
+
+
+def pieces(repo, base, head, notes):
+    found = []
+    for path, new_file, added, removed in changes(repo, base, head):
+        try:
+            text = lines_of(git(repo, 'show', f'{head}:{path}'))
+        except ValueError:
+            text = []  # the file was deleted
+        spans = functions(text) if path.endswith('.rs') else []
+        owner = {no: k for k, (_, first, last) in enumerate(spans) for no in range(first, last + 1)}
+        touched = {owner[no] for no in [*added, *removed] if no in owner}
+        rest = Piece(path, '', new_file)
+        parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
+        for no in range(1, len(text) + 2):
+            piece = parts.get(owner.get(no), rest)
+            piece.lines += [Line(None, '-', t) for t in removed.get(no, [])]
+            if no <= len(text) and (no in added or piece is not rest):
+                piece.lines.append(Line(no, '+' if no in added else ' ', text[no - 1]))
+        found += [p for p in [rest, *parts.values()] if p.lines or not (added or removed)]
+    for piece in found:
+        piece.level = level_of(piece, notes.get('rules', []))
+    for about in notes.get('functions', []):
+        hits = [p for p in found if (p.path, p.name) == (about['path'], about['fn'])]
+        if not hits:
+            raise ValueError(f'notes describe {about["path"]} · {about["fn"]}, which the diff does not touch')
+        for piece in hits:
+            piece.level, piece.say, piece.note = about['level'], about.get('say', []), about.get('note', '')
+    return found
+
+
+esc = html.escape
+LEVELS = [
+    (0, 'Chưa xếp loại', 'Tool không biết đây là gì. Xem qua, rồi khai báo trong file ghi chú.'),
+    (1, 'Đọc code thật', 'Quyền, dữ liệu, và những dòng sửa vào file có từ trước.'),
+    (2, 'Đọc mã giả', 'Tải, lưu, xoá trong giao diện. Chỗ nào lạ thì mở code.'),
+    (3, 'Chạy thử', 'Vẽ giao diện và chữ. Xem trên app, không cần đọc code.'),
+    (4, 'Đọc tên test', 'Test mới. Tên test nói app hứa điều gì.'),
+]
+CSS = '''
+html{color-scheme:light}:root{--bg:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e7;--soft:#f6f6f7;--add:#e7f6ec;--del:#fdecec;--mark:#b25000}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
+main{max-width:1360px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
+.dim,.sum{color:var(--dim)}.flow{margin:20px 0 0}.flow b{font-weight:600}
+section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{display:flex;gap:12px;align-items:baseline}
+.head .n{margin-left:auto;color:var(--dim);white-space:nowrap}
+.warn h2{color:var(--mark)}.fn{margin-top:26px}.fn h3{font-size:16px;margin:0;font-weight:600}.where{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+.two{display:grid;gap:20px;margin-top:10px}@media(min-width:1000px){.two{grid-template-columns:minmax(300px,5fr) 8fr}.say{position:sticky;top:16px;align-self:start}}
+.two>*{min-width:0}table{border-collapse:collapse;width:100%}td{vertical-align:top;padding:6px 0;border-bottom:1px solid var(--line)}
+td+td{padding-left:14px;font-weight:600}.note{margin:12px 0 0;color:var(--mark)}
+pre{margin:0;padding:8px 0;background:var(--soft);border-radius:8px;overflow:auto;max-height:560px;font:12.5px/1.6 Consolas,ui-monospace,monospace}
+pre span{display:block;min-width:max-content;padding-right:12px}pre i{display:inline-block;width:52px;padding-right:12px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
+.add{background:var(--add)}.del{background:var(--del)}summary{cursor:pointer;color:var(--dim)}details>pre{margin-top:8px}.fn details{margin-top:6px}
+'''
+
+
+def code(piece):
+    # In a new file every line is new: colouring them all would say nothing.
+    kinds = {'+': '' if piece.new_file else 'add', '-': 'del', ' ': ''}
+    return '<pre>' + ''.join(f'<span class="{kinds[l.kind]}"><i>{l.no or "−"}</i>{esc(l.text) or " "}</span>' for l in piece.lines) + '</pre>'
+
+
+def show(piece):
+    size = f'{piece.added} dòng mới' + (f', {piece.removed} dòng bỏ' if piece.removed else '')
+    head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3><div class="where">{esc(piece.path)} · {size}</div>'
+    if not piece.say:
+        body = code(piece) if piece.level == 1 else f'<details><summary>Xem code</summary>{code(piece)}</details>'
+        return f'<div class="fn">{head}<div class="two" style="grid-template-columns:1fr">{body}</div></div>'
+    rows = ''.join('<tr>' + ''.join(f'<td>{esc(part.strip())}</td>' for part in line.split('→', 1)) + '</tr>' for line in piece.say)
+    note = f'<p class="note"><b>Để ý:</b> {esc(piece.note)}</p>' if piece.note else ''
+    body = code(piece) if piece.level == 1 else f'<details><summary>Xem code</summary>{code(piece)}</details>'
+    return f'<div class="fn">{head}<div class="two"><div class="say"><table>{rows}</table>{note}</div><div>{body}</div></div></div>'
+
+
+def page(found, notes, head):
+    out = []
+    for level, title, why in LEVELS:
+        mine = sorted((p for p in found if p.level == level), key=lambda p: not p.say)
+        if not mine:
+            continue
+        body = ''.join(map(show, mine))
+        if level >= 3:
+            body = f'<details><summary>Mở {len(mine)} mục</summary>{body}</details>'
+        count = sum(p.added + p.removed for p in mine)
+        out.append(f'<section><div class="head{" warn" if level == 0 else ""}"><h2>{title}</h2><span class="n">{len(mine)} mục · {count} dòng</span></div>'
+                   f'<div class="sum">{why}</div>{body}</section>')
+    title = esc(notes.get('title', 'Đọc diff'))
+    flow = ' → '.join(f'<b>{esc(s)}</b>' for s in notes.get('flow', []))
+    return (f'<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{title}</title><style>{CSS}</style><main><h1>{title}</h1><div class="dim">Tính đến commit {esc(head)} · '
+            f'{sum(p.added + p.removed for p in found)} dòng thay đổi</div>' + (f'<p class="flow">{flow}</p>' if flow else '') + ''.join(out) + '</main></html>')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('repo')
+    ap.add_argument('--base', default='main')
+    ap.add_argument('--head', default='HEAD')
+    ap.add_argument('--notes')
+    ap.add_argument('--out', default='diff-decoder.html')
+    args = ap.parse_args()
+    notes = {}
+    if args.notes:
+        with open(args.notes, encoding='utf-8') as f:
+            notes = json.load(f)
+    found = pieces(args.repo, args.base, args.head, notes)
+    with open(args.out, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(page(found, notes, git(args.repo, 'rev-parse', '--short', args.head).strip()))
+    for level, title, _ in LEVELS:
+        mine = [p for p in found if p.level == level]
+        print(f'{title}: {len(mine)} pieces, {sum(p.added + p.removed for p in mine)} lines')
+
+
+if __name__ == '__main__':
+    import sys
+    sys.stdout.reconfigure(encoding='utf-8')
+    main()
