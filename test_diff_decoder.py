@@ -1,3 +1,4 @@
+import html
 import json, os, re, subprocess, sys, tempfile, unittest
 
 import diff_decoder as dd
@@ -314,6 +315,29 @@ class Decoder(unittest.TestCase):
         self.assertIn('data-cols="2"', out)
         self.assertIn('dd:cols', out)
         self.assertNotIn('max-height', out)
+
+    def test_rust_is_coloured_and_still_escaped(self):
+        text = 'pub fn f<\'a>(x: &\'a str) -> Vec<u32> { g("<b> // no", \'"\') } // <done>'
+        out = dd.colour([text])[0]
+        self.assertIn('<b class="k">pub</b>', out)
+        self.assertIn('<b class="f">f</b>', out)
+        self.assertIn('<b class="t">Vec</b>', out)
+        self.assertIn('<b class="s">&quot;&lt;b&gt; // no&quot;</b>', out)
+        self.assertIn('<b class="c">// &lt;done&gt;</b>', out)
+        self.assertNotIn('<done>', out)
+        self.assertEqual(html.unescape(re.sub(r'<[^>]+>', '', out)), text)
+
+    def test_colour_keeps_every_line_of_a_long_comment_or_string(self):
+        lines = ['/* a /* nested */', 'still comment */ let x = r#"one', '', 'two"#;']
+        out = dd.colour(lines)
+        self.assertEqual([html.unescape(re.sub(r'<[^>]+>', '', line)) for line in out], lines)
+        self.assertTrue(out[1].startswith('<b class="c">still comment */</b>'))
+        self.assertIn('<b class="k">let</b>', out[1])
+        self.assertEqual(out[3].split('</b>')[0], '<b class="s">two&quot;#')
+
+    def test_only_rust_files_are_coloured(self):
+        self.assertIn('<b class="k">fn</b>', dd.show(self.find('src/a.rs', 'kept')))
+        self.assertNotIn('<b class=', dd.code(dd.Piece('notes.md', '', True, lines=[dd.Line(1, '+', 'fn main')])))
 
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))

@@ -8,8 +8,8 @@ Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names on
 import argparse, fnmatch, hashlib, html, io, json, re, subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from itertools import groupby
-from flags import Flag, RUST, delimiters, file_flags, rust_scan, tokens
+from itertools import groupby, islice, pairwise
+from flags import BLOCK, Flag, RUST, delimiters, file_flags, rust_scan, tokens
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+((?:r#)?\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
@@ -322,6 +322,8 @@ td+td{padding-left:14px;font-weight:600}.note{margin:12px 0 0;color:var(--mark)}
 .code{margin:8px 0 0;padding:8px 0;background:var(--soft);border-radius:8px;font:13.5px/1.6 Consolas,ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .code span{position:relative;display:block;min-width:0;padding:0 12px 0 60px}
 .code i{position:absolute;left:0;width:60px;padding-right:20px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
+.code b{font-weight:normal}
+.code .k{color:#68259a}.code .t{color:#005e63}.code .f{color:#17469d}.code .s{color:#8c3d13}.code .c{color:#4d5a50}
 .code .twin{display:none}
 @media(min-width:900px){
     .columns{display:flex}
@@ -388,11 +390,113 @@ if (location.hash) revealTarget();
 '''
 
 
+RUST_KEYWORDS = frozenset('''
+    Self abstract as async await become box break const continue crate do dyn else enum extern
+    false final fn for gen if impl in let loop match mod move mut override priv pub ref return
+    self static struct super trait true try type typeof union unsafe unsized use virtual where
+    while yield
+'''.split())
+RUST_TYPES = frozenset('bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize'.split())
+RUST_COLOUR_STRING = re.compile(
+    r'(?:b|c)?r(?P<hash>#*)".*?(?:"(?P=hash)|\Z)|'
+    r'(?:b|c)?"(?:\\.|[^"\\])*(?:"|\\?\Z)', re.DOTALL)
+RUST_LIFETIME = re.compile(r"'[^\W\d]\w*")
+
+
+def _is_rust_type(name):
+    return name in RUST_TYPES or (name != 'Self' and name.removeprefix('r#')[:1].isupper())
+
+
+def _rust_colour_tokens(source):
+    pos = 0
+    while pos < len(source):
+        if match := RUST_COLOUR_STRING.match(source, pos):
+            end, kind = match.end(), 's'
+        else:
+            match = RUST.match(source, pos)
+            word = match[0]
+            end, kind = match.end(), ''
+            if word == '/*':
+                depth = 1
+                end, kind = len(source), 'c'
+                for mark in BLOCK.finditer(source, match.end()):
+                    depth += 1 if mark[0] == '/*' else -1
+                    if not depth:
+                        end = mark.end()
+                        break
+            elif word.startswith('//'):
+                kind = 'c'
+            elif word.startswith("'") and word != "'":
+                kind = 's'
+            elif word == 'b' and source.startswith("'", end):
+                char = RUST.match(source, end)
+                if char[0] != "'":
+                    end, kind = char.end(), 's'
+            elif word == "'" and (lifetime := RUST_LIFETIME.match(source, pos)):
+                end = lifetime.end()
+            elif word == '!' and source.startswith('=', end):
+                end += 1
+        yield source[pos:end], kind
+        pos = end
+
+
+def colour(lines: list[str]) -> list[str]:
+    """Escape Rust source and give each line its own syntax tags."""
+    parts = list(_rust_colour_tokens('\n'.join(lines)))
+    words = [i for i, (word, kind) in enumerate(parts) if kind != 'c' and not word.isspace()]
+    words.append(len(parts))
+    previous = ''
+    for index, next_index in pairwise(words):
+        word, kind = parts[index]
+        if not kind and word.removeprefix('r#').isidentifier():
+            following = parts[next_index][0] if next_index < len(parts) else ''
+            if word in RUST_KEYWORDS:
+                kind = 'k'
+            elif previous == 'fn' or following in ('(', '!'):
+                kind = 'f'
+            elif _is_rust_type(word):
+                kind = 't'
+            parts[index] = word, kind
+        previous = word
+
+    rendered = []
+    for word, kind in parts:
+        escaped = esc(word)
+        if kind:
+            escaped = '\n'.join(f'<b class="{kind}">{part}</b>' if part else ''
+                                for part in escaped.split('\n'))
+        rendered.append(escaped)
+    fragments = iter(''.join(rendered).split('\n'))
+    return ['\n'.join(islice(fragments, line.count('\n') + 1)) for line in lines]
+
+
+def _colour_piece(lines):
+    rendered = [''] * len(lines)
+    for removed in (False, True):
+        side = [(index, line.old_no if removed else line.no, line.text)
+                for index, line in enumerate(lines) if (line.kind == '-') == removed]
+        first = 0
+        while first < len(side):
+            end = first + 1
+            while end < len(side):
+                previous = side[end - 1][1]
+                if previous is None or side[end][1] != previous + 1:
+                    break
+                end += 1
+            run = side[first:end]
+            for (index, _, _), text in zip(run, colour([text for _, _, text in run])):
+                rendered[index] = text
+            first = end
+    return rendered
+
+
 def code(piece):
     kinds = {'+': 'add', '-': 'del', ' ': ''}
     flagged = {flag.no for flag in piece.flags if flag.no is not None}
     present = {line.kind for line in piece.lines}
     sides = len(present) > 1 or ' ' in present
+    texts = iter(_colour_piece(piece.lines) if piece.path.endswith('.rs')
+                 else (esc(line.text) for line in piece.lines))
     rows = []
     row = 0
     for _, lines in groupby(piece.lines, key=lambda line: (line.hunk, line.kind == ' ')):
@@ -408,7 +512,7 @@ def code(piece):
             if line.no in flagged:
                 kind = f'{kind} flagged'.strip()
             number = line.old_no if line.kind == '-' else line.no
-            text = esc(line.text) or ' '
+            text = next(texts) or ' '
             rows.append(f'<span class="{kind}" style="--r:{line_row}"><i>{number or ""}</i>{text}</span>')
             if sides and line.kind == ' ':
                 rows.append(f'<span class="twin" style="--r:{line_row}"><i>{line.old_no or ""}</i>{text}</span>')
