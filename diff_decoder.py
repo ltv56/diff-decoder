@@ -342,8 +342,8 @@ main{max-width:1400px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;mar
 section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{display:flex;gap:12px;align-items:baseline}
 .head .n{margin-left:auto;color:var(--dim);white-space:nowrap}
 .warn h2{color:var(--mark)}.fn{margin-top:16px;background:var(--card);border:1px solid var(--line);border-radius:10px}
-.bar{position:sticky;top:0;z-index:1;display:flex;align-items:baseline;justify-content:space-between;gap:4px 16px;flex-wrap:wrap;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
-.bar strong{overflow-wrap:anywhere}.bar .size{color:var(--dim);white-space:nowrap}
+.bar{position:sticky;top:0;z-index:1;display:flex;align-items:baseline;gap:4px 16px;flex-wrap:wrap;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.bar strong{overflow-wrap:anywhere}.bar .size{color:var(--dim);white-space:nowrap;margin-right:auto}
 .bar .act{color:inherit;font-size:13px;white-space:nowrap;text-underline-offset:2px}
 .file-view main{max-width:none}
 .file-view main>section{margin-top:0;border:0;padding:0}
