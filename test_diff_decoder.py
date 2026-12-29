@@ -280,6 +280,41 @@ class Decoder(unittest.TestCase):
         self.assertIn('.add::before{content:"+"', css)
         self.assertIn('.del::before{content:"−"', css)
 
+    def rows(self, piece):
+        """(class, row in the two-column view, line number) for every code line on the page."""
+        return re.findall(r'<span class="([^"]*)" style="--r:(\d+)"><i>(\d*)</i>', dd.show(piece))
+
+    def test_the_old_and_new_line_sit_in_the_same_row(self):
+        kept = self.find('src/a.rs', 'kept')
+        self.assertEqual(self.rows(kept), [('', '1', '4'), ('twin', '1', '3'), ('del', '2', '4'), ('add', '2', '5'),
+                                           ('', '3', '6'), ('twin', '3', '5')])
+        self.assertIn('<pre class="code sides">', dd.show(kept))
+
+    def test_lines_changed_far_apart_are_not_put_side_by_side(self):
+        self.git('checkout', '-q', 'main')
+        self.write('far.txt', 'a\nb\nc\nd\ne\n')
+        self.commit()
+        self.git('checkout', '-q', 'work')
+        self.git('merge', '-q', '--no-edit', 'main')
+        self.write('far.txt', 'b\nc\nd\ne\nf\n')
+        self.commit()
+        rows = self.rows(self.find('far.txt', ''))
+        self.assertEqual([(kind, number) for kind, _, number in rows], [('del', '1'), ('add', '5')])
+        self.assertNotEqual(rows[0][1], rows[1][1])
+
+    def test_a_file_that_is_all_new_stays_in_one_column(self):
+        shown = dd.show(self.find('tests/new.rs', 'n'))
+        self.assertIn('<pre class="code">', shown)
+        self.assertNotIn('twin', shown)
+
+    def test_each_piece_is_a_card_and_the_columns_can_be_switched(self):
+        out = dd.page(self.pieces(), {}, 'work')
+        self.assertEqual(out.count('<div class="bar">'), len(self.pieces()))
+        self.assertIn('data-cols="1"', out)
+        self.assertIn('data-cols="2"', out)
+        self.assertIn('dd:cols', out)
+        self.assertNotIn('max-height', out)
+
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
 

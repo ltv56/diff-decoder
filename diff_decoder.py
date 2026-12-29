@@ -8,6 +8,7 @@ Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names on
 import argparse, fnmatch, hashlib, html, io, json, re, subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from itertools import groupby
 from flags import Flag, RUST, delimiters, file_flags, rust_scan, tokens
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+((?:r#)?\w+)')
@@ -23,6 +24,8 @@ class Line:
     no: int | None
     kind: str  # '+', '-' or ' '
     text: str
+    old_no: int | None = None
+    hunk: int | None = None
 
 
 @dataclass(frozen=True)
@@ -109,7 +112,7 @@ def check_rules(repo, head, notes, sources=None):
 
 
 def changes(repo, base, head):
-    """[(path, new_file, added line numbers, {line number: [removed lines shown before it]})]"""
+    """For each file, map added lines to their hunk start and hunk starts to removed text."""
     files, left, right = [], 0, 0
     patch = git(repo, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff',
                 '--src-prefix=a/', '--dst-prefix=b/', '--no-textconv', '--inter-hunk-context=0', f'{base}...{head}')
@@ -120,10 +123,10 @@ def changes(repo, base, head):
             files[-1][3].setdefault(at, []).append(line[1:].rstrip('\r'))
         elif right and line.startswith('+'):
             right -= 1
-            files[-1][2].add(no)
+            files[-1][2][no] = at
             no += 1
         elif line.startswith('diff --git '):
-            files.append([line.rsplit(' b/', 1)[-1], False, set(), {}])
+            files.append([line.rsplit(' b/', 1)[-1], False, {}, {}])
         elif line.startswith('new file'):
             files[-1][1] = True
         elif line.startswith(('--- a/', '+++ b/')):
@@ -249,14 +252,22 @@ def pieces(repo, base, head, notes, sources=None):
             hashes[name].update((line + '\n').encode('utf-8'))
         flags = list(file_flags(path, new_file, text, added, removed, notes.get('flags', [])))
         flagged = {f.no for f in flags if f.no is not None}
-        touched = {owner[no] for no in added | removed.keys() | flagged if no in owner}
+        touched = {owner[no] for no in added.keys() | removed.keys() | flagged if no in owner}
         rest = Piece(path, '', new_file)
         parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
+        old_no = 1
         for no in range(1, len(text) + 2):
             piece = parts.get(owner.get(no), rest)
-            piece.lines += [Line(None, '-', t) for t in removed.get(no, [])]
-            if no <= len(text) and (no in added or no in flagged or piece is not rest):
-                piece.lines.append(Line(no, '+' if no in added else ' ', text[no - 1]))
+            for lost in removed.get(no, ()):
+                piece.lines.append(Line(None, '-', lost, old_no=old_no, hunk=no))
+                old_no += 1
+            if no <= len(text):
+                if no in added:
+                    piece.lines.append(Line(no, '+', text[no - 1], hunk=added[no]))
+                else:
+                    if no in flagged or piece is not rest:
+                        piece.lines.append(Line(no, ' ', text[no - 1], old_no=old_no))
+                    old_no += 1
         file_piece = rest if rest.lines or not parts else next(iter(parts.values()))
         for flag in flags:
             piece = parts.get(owner.get(flag.no), rest) if flag.no is not None else file_piece
@@ -291,28 +302,60 @@ LEVELS = [
     (4, 'Đọc tên test', 'Test mới. Tên test nói app hứa điều gì.'),
 ]
 CSS = '''
-html{color-scheme:light}:root{--bg:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e7;--soft:#f6f6f7;--add:#dff4e5;--del:#fce5e5;--mark:#b25000}
+html{color-scheme:light}:root{--bg:#f6f6f7;--card:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e7;--soft:#f6f6f7;--add:#dff4e5;--del:#fce5e5;--mark:#b25000}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
-main{max-width:1360px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
+main{max-width:1400px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
 .dim,.sum{color:var(--dim)}.flow{margin:20px 0 0}.flow b{font-weight:600}
+.columns{display:none;gap:8px;margin-top:16px}.columns button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+.columns [aria-pressed="true"]{border-color:var(--dim);font-weight:600}
 .rules{margin-top:20px;text-align:left}.rules th,.rules td{padding:6px 12px 6px 0}.rules td{font-weight:normal}.missing{color:#a51e24}
 .level-index{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:20px}.level-index a{color:inherit;text-underline-offset:3px}
 section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{display:flex;gap:12px;align-items:baseline}
 .head .n{margin-left:auto;color:var(--dim);white-space:nowrap}
-.warn h2{color:var(--mark)}.fn{margin-top:26px}.fn h3{font-size:16px;margin:0;font-weight:600}.where{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+.warn h2{color:var(--mark)}.fn{margin-top:16px;background:var(--card);border:1px solid var(--line);border-radius:10px}
+.bar{position:sticky;top:0;z-index:1;display:flex;align-items:baseline;justify-content:space-between;gap:4px 16px;flex-wrap:wrap;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.bar strong{overflow-wrap:anywhere}.bar .size{color:var(--dim);white-space:nowrap}
+.fn-body{padding:12px 16px 16px}.fn h3{font-size:16px;margin:0;font-weight:600}.where{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
 .where a{color:inherit;text-underline-offset:2px}
-.two{display:grid;gap:20px;margin-top:10px}@media(min-width:1000px){.two{grid-template-columns:minmax(300px,5fr) 8fr}.say{position:sticky;top:16px;align-self:start}}
-.two>*{min-width:0}table{border-collapse:collapse;width:100%}td{vertical-align:top;padding:6px 0;border-bottom:1px solid var(--line)}
+.say{margin-top:8px;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%}td{vertical-align:top;padding:6px 0;border-bottom:1px solid var(--line)}
 td+td{padding-left:14px;font-weight:600}.note{margin:12px 0 0;color:var(--mark)}
-pre{margin:0;padding:8px 0;background:var(--soft);border-radius:8px;overflow:auto;max-height:560px;font:12.5px/1.6 Consolas,ui-monospace,monospace}
-pre span{position:relative;display:block;min-width:max-content;padding-right:12px}pre i{display:inline-block;width:60px;padding-right:20px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
+.code{margin:8px 0 0;padding:8px 0;background:var(--soft);border-radius:8px;font:13.5px/1.6 Consolas,ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.code span{position:relative;display:block;min-width:0;padding:0 12px 0 60px}
+.code i{position:absolute;left:0;width:60px;padding-right:20px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
+.code .twin{display:none}
+@media(min-width:900px){
+    .columns{display:flex}
+    :root:not([data-cols="1"]) .sides{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:1px;background:linear-gradient(var(--line),var(--line)) center/1px 100% no-repeat var(--soft)}
+    :root:not([data-cols="1"]) .sides span{grid-row:var(--r);grid-column:2}
+    :root:not([data-cols="1"]) .sides :is(.del,.twin){display:block;grid-column:1}
+}
 .add{background:var(--add)}.del{background:var(--del)}
 .add::before{content:"+";color:#17632d}.del::before{content:"−";color:#a51e24}
 .add::before,.del::before{position:absolute;top:0;left:45px;user-select:none}
-summary{cursor:pointer;color:var(--dim)}details>pre{margin-top:8px}.fn details{margin-top:6px}
+summary{cursor:pointer;color:var(--dim)}.fn details{margin-top:6px}
 .flags{color:#a51e24;margin:8px 0}.flags ul{margin:0;padding-left:22px}.flagged{box-shadow:inset 3px 0 #b4232b;background:#ffedbf}
 '''
 SCRIPT = '''
+const columnButtons = document.querySelectorAll('.columns button');
+function setColumns(cols) {
+    document.documentElement.dataset.cols = cols;
+    for (const button of columnButtons) {
+        button.setAttribute('aria-pressed', String(button.dataset.cols === cols));
+    }
+}
+let cols = '2';
+try {
+    if (localStorage.getItem('dd:cols') === '1') cols = '1';
+} catch {}
+setColumns(cols);
+for (const button of columnButtons) {
+    button.addEventListener('click', () => {
+        setColumns(button.dataset.cols);
+        try {
+            localStorage.setItem('dd:cols', button.dataset.cols);
+        } catch {}
+    });
+}
 const boxes = Array.from(document.querySelectorAll('input[data-mark]'));
 const count = document.getElementById('read-count');
 function updateReadCount() {
@@ -348,13 +391,29 @@ if (location.hash) revealTarget();
 def code(piece):
     kinds = {'+': 'add', '-': 'del', ' ': ''}
     flagged = {flag.no for flag in piece.flags if flag.no is not None}
+    present = {line.kind for line in piece.lines}
+    sides = len(present) > 1 or ' ' in present
     rows = []
-    for line in piece.lines:
-        kind = kinds[line.kind]
-        if line.no in flagged:
-            kind = f'{kind} flagged'.strip()
-        rows.append(f'<span class="{kind}"><i>{line.no or ""}</i>{esc(line.text) or " "}</span>')
-    return '<pre>' + ''.join(rows) + '</pre>'
+    row = 0
+    for _, lines in groupby(piece.lines, key=lambda line: (line.hunk, line.kind == ' ')):
+        offsets = {'+': 0, '-': 0}
+        for line in lines:
+            if line.kind == ' ':
+                row += 1
+                line_row = row
+            else:
+                offsets[line.kind] += 1
+                line_row = row + offsets[line.kind]
+            kind = kinds[line.kind]
+            if line.no in flagged:
+                kind = f'{kind} flagged'.strip()
+            number = line.old_no if line.kind == '-' else line.no
+            text = esc(line.text) or ' '
+            rows.append(f'<span class="{kind}" style="--r:{line_row}"><i>{number or ""}</i>{text}</span>')
+            if sides and line.kind == ' ':
+                rows.append(f'<span class="twin" style="--r:{line_row}"><i>{line.old_no or ""}</i>{text}</span>')
+        row += max(offsets.values())
+    return f'<pre class="code{" sides" if sides else ""}">{"".join(rows)}</pre>'
 
 
 def flag_rows(flags):
@@ -385,8 +444,9 @@ def call_line(label, calls):
 
 
 def show(piece):
-    size = f'{piece.added} dòng mới' + (f', {piece.removed} dòng bỏ' if piece.removed else '')
-    head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3><div class="where">{esc(piece.path)} · {size}</div>'
+    size = f'+{piece.added} dòng mới · −{piece.removed} dòng bỏ'
+    bar = f'<div class="bar"><strong>{esc(piece.path)}</strong><span class="size">{size}</span></div>'
+    head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3>'
     head += call_line('Gọi tới', piece.calls) + call_line('Được gọi từ', piece.called_by)
     head += f'<label class="dim"><input type="checkbox" data-mark="{esc(piece.mark)}" autocomplete="off"> Đã đọc</label>'
     if piece.stale:
@@ -397,12 +457,12 @@ def show(piece):
         body = f'<div><div class="flags"><b>Cờ đỏ</b><ul>{rows}</ul></div>{body}</div>'
     elif piece.level != 1 and not piece.stale:
         body = f'<details><summary>Xem code</summary>{body}</details>'
-    start = f'<div class="fn" id="fn-{esc(piece.mark)}">{head}'
-    if not piece.say:
-        return f'{start}<div class="two" style="grid-template-columns:1fr">{body}</div></div>'
+    start = f'<div class="fn" id="fn-{esc(piece.mark)}">{bar}<div class="fn-body">{head}'
     rows = ''.join('<tr>' + ''.join(f'<td>{esc(part.strip())}</td>' for part in line.split('→', 1)) + '</tr>' for line in piece.say)
+    table = f'<table>{rows}</table>' if rows else ''
     note = f'<p class="note"><b>Để ý:</b> {esc(piece.note)}</p>' if piece.note else ''
-    return f'{start}<div class="two"><div class="say"><table>{rows}</table>{note}</div><div>{body}</div></div></div>'
+    say = f'<div class="say">{table}{note}</div>' if table or note else ''
+    return f'{start}{say}{body}</div></div>'
 
 
 def rules_table(rules):
@@ -443,6 +503,9 @@ def page(found, notes, head, rules=()):
             f'<title>{title}</title><style>{CSS}</style><main><h1>{title}</h1><div class="dim">Tính đến commit {esc(head)} · '
             f'{sum(p.added + p.removed for p in found)} dòng thay đổi · '
             f'<span id="read-count" aria-live="polite">đã đọc 0/{len(found)}</span></div>'
+            '<div class="columns" role="group" aria-label="Bố cục diff">'
+            '<button type="button" data-cols="1" aria-pressed="false">Một cột</button>'
+            '<button type="button" data-cols="2" aria-pressed="true">Hai cột</button></div>'
             + (f'<p class="flow">{flow}</p>' if flow else '') + index + rules_table(rules) + ''.join(out)
             + f'</main><script>{SCRIPT}</script></html>')
 
