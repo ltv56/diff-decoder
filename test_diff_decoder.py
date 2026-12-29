@@ -1,5 +1,6 @@
 import html
-import json, os, re, subprocess, sys, tempfile, unittest
+import json, os, re, subprocess, sys, tempfile, unittest, urllib.parse
+from pathlib import Path
 
 import diff_decoder as dd
 
@@ -349,6 +350,28 @@ class Decoder(unittest.TestCase):
         self.assertEqual(len(set(files)), len(set(paths)))
         self.assertGreater(len(paths), len(set(paths)))
         self.assertIn("startsWith('#file-')", out)
+
+    def editor_links(self):
+        return {(p.path, p.name): re.findall(r'<a class="act" href="(vscode://file/[^"]+)"', dd.show(p)) for p in self.pieces()}
+
+    def test_each_card_opens_the_editor_at_its_first_change(self):
+        links = self.editor_links()
+        root = urllib.parse.quote(Path(self.dir.name).resolve().as_posix().lstrip('/'), safe='/:')
+        self.assertEqual(links['src/a.rs', 'kept'], [f'vscode://file/{root}/src/a.rs:5'])
+        self.assertTrue(links['src/đặt lịch.sql', ''][0].endswith('/src/%C4%91%E1%BA%B7t%20l%E1%BB%8Bch.sql:1'))
+        self.assertNotIn('Số dòng có thể lệch', dd.page(self.pieces(), {}, 'work'))
+
+    def test_the_card_warns_when_the_file_on_disk_differs(self):
+        self.write('src/a.rs', 'changed on disk\n')
+        shown = {(p.path, p.name): dd.show(p) for p in self.pieces()}
+        self.assertIn('Số dòng có thể lệch', shown['src/a.rs', 'kept'])
+        self.assertNotIn('Số dòng có thể lệch', shown['tests/new.rs', 'n'])
+
+    def test_a_file_missing_from_disk_has_no_editor_link(self):
+        os.remove(os.path.join(self.dir.name, 'tests', 'new.rs'))
+        piece = self.find('tests/new.rs', 'n')
+        self.assertNotIn('vscode:', dd.show(piece))
+        self.assertIn('không có trên đĩa', dd.show(piece))
 
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;<b class="t">str</b>', dd.page(self.pieces(), {}, 'work'))

@@ -5,14 +5,18 @@ python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [
 notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}], flags [{pattern, text, path}], rules_checked [{text, test, broken_on}].
 Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names only. 0 is "nobody sorted this yet".
 """
-import argparse, fnmatch, hashlib, html, io, json, re, subprocess
+import argparse, ast, fnmatch, hashlib, html, io, json, re, subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import groupby, islice, pairwise
+from pathlib import Path
+from urllib.parse import quote
+
 from flags import BLOCK, Flag, RUST, delimiters, file_flags, rust_scan, tokens
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+((?:r#)?\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+DIFF_OPTIONS = ('--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative')
 FLAG_ORDER = {kind: rank for rank, kind in enumerate((
     'no-where', 'sql-format', 'migration', 'test-removed', 'test-ignored',
     'dependency', 'custom', 'panic', 'unsafe',
@@ -51,6 +55,8 @@ class Piece:
     flags: list[Flag] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
     called_by: list[Call] = field(default_factory=list)
+    editor_href: str | None = None
+    disk_changed: bool = False
 
     @property
     def added(self):
@@ -114,8 +120,8 @@ def check_rules(repo, head, notes, sources=None):
 def changes(repo, base, head):
     """For each file, map added lines to their hunk start and hunk starts to removed text."""
     files, left, right = [], 0, 0
-    patch = git(repo, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff',
-                '--src-prefix=a/', '--dst-prefix=b/', '--no-textconv', '--inter-hunk-context=0', f'{base}...{head}')
+    patch = git(repo, 'diff', *DIFF_OPTIONS, '-U0', '--src-prefix=a/', '--dst-prefix=b/',
+                '--inter-hunk-context=0', f'{base}...{head}', '--')
     for line in patch.split('\n'):
         # Counted, because a removed SQL comment looks like a file header.
         if left and line.startswith('-'):
@@ -126,11 +132,14 @@ def changes(repo, base, head):
             files[-1][2][no] = at
             no += 1
         elif line.startswith('diff --git '):
-            files.append([line.rsplit(' b/', 1)[-1], False, {}, {}])
+            # With renames off, the two paths differ only in the a/ and b/ prefixes.
+            header = line.removeprefix('diff --git ')
+            path = header[len(header) // 2 + 1:]
+            if path.startswith('"'):
+                path = ast.literal_eval(path)
+            files.append([path[2:], False, {}, {}])
         elif line.startswith('new file'):
             files[-1][1] = True
-        elif line.startswith(('--- a/', '+++ b/')):
-            files[-1][0] = line[6:].rstrip('\t')
         elif m := HUNK.match(line):
             left, right = (int(n) if n is not None else 1 for n in (m[2], m[4]))
             no = int(m[3])
@@ -234,15 +243,24 @@ def pieces(repo, base, head, notes, sources=None):
         level = entry.get('level')
         if type(level) is not int or not 0 <= level <= 4:
             raise ValueError(f'notes level must be an integer from 0 to 4, got {level!r}')
+    inside, _, cdup = git(repo, 'rev-parse', '--is-inside-work-tree', '--show-cdup').partition('\n')
+    root = Path(repo, cdup.rstrip('\n')).resolve() if inside == 'true' else None
+    dirty = set()
+    if root is not None:
+        dirty = set(git(repo, 'diff', *DIFF_OPTIONS, '--name-only', '-z', head, '--').split('\0'))
     found = []
     for path, new_file, added, removed in changes(repo, base, head):
         if path.endswith('.rs') and sources is None:
             sources = rust_sources(repo, head)
         try:
             source = sources[path] if sources and path in sources else git(repo, 'show', f'{head}:{path}')
-            text = lines_of(source)
         except ValueError:
-            text = []  # the file was deleted
+            source = None  # the file was deleted
+        text = lines_of(source) if source is not None else []
+        disk_path = root / path if root is not None else None
+        editor_path = None
+        if disk_path is not None and disk_path.is_file():
+            editor_path = quote(disk_path.as_posix().lstrip('/'), safe='/:')
         spans = functions(text) if path.endswith('.rs') else []
         owner = {no: k for k, (_, first, last) in enumerate(spans) for no in range(first, last + 1)}
         # A note covers every function with the same name, even unchanged ones.
@@ -275,6 +293,12 @@ def pieces(repo, base, head, notes, sources=None):
         for piece in [rest, *parts.values()]:
             if piece.lines or not (added or removed):
                 piece.hash = hashes[piece.name].hexdigest()[:12]
+                if editor_path is not None:
+                    line = next((line.no for line in piece.lines if line.kind == '+'), None)
+                    if line is None:
+                        line = next((line.hunk for line in piece.lines if line.kind == '-'), 1)
+                    piece.editor_href = f'vscode://file/{editor_path}:{line}'
+                    piece.disk_changed = path in dirty or source is None
                 found.append(piece)
     seen = defaultdict(int)
     for piece in found:
@@ -580,11 +604,15 @@ def call_line(label, calls):
 def show(piece):
     size = f'+{piece.added} dòng mới · −{piece.removed} dòng bỏ'
     file_id = hashlib.sha256(piece.path.encode('utf-8')).hexdigest()[:16]
+    editor = (f'<a class="act" href="{esc(piece.editor_href)}">VS Code</a>' if piece.editor_href
+              else '<span class="dim">file không có trên đĩa</span>')
     bar = (f'<div class="bar"><strong>{esc(piece.path)}</strong><span class="size">{size}</span>'
-           f'<a class="act" href="#file-{file_id}" target="_blank" rel="noopener">↗ Tab riêng</a></div>')
+           f'<a class="act" href="#file-{file_id}" target="_blank" rel="noopener">↗ Tab riêng</a>{editor}</div>')
     head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3>'
     head += call_line('Gọi tới', piece.calls) + call_line('Được gọi từ', piece.called_by)
     head += f'<label class="dim"><input type="checkbox" data-mark="{esc(piece.mark)}" autocomplete="off"> Đã đọc</label>'
+    if piece.disk_changed:
+        head += '<p class="note">Số dòng có thể lệch vì file trên đĩa khác với phiên bản đang được xem.</p>'
     if piece.stale:
         head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
     body = code(piece)
