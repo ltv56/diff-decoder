@@ -23,6 +23,12 @@ Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 test nam
 The index at the top links to each non-empty level and shows its item and changed-line counts.
 Functions are recognised in Rust files; other files are shown as one piece.
 
+Each piece has its own card. On wide screens, changes appear in old and new columns. Use the switch above the cards to read them in one column. Rust code has syntax colouring.
+
+**Tab riêng** opens just that file in a new tab. **VS Code** opens the file on disk at its first change. The card warns you if the disk copy differs from the reviewed version and the line number may be off.
+
+Markdown cards start in **Diff**. Choose **Xem bản render** to read the whole file at `--head`. A green bar marks each block with added lines. Images appear as alt text.
+
 Each changed Rust function lists the changed functions it calls and those that call it.
 The tool matches names only, so it can link to the wrong function or miss a call.
 When several changed functions share a name, the page shows the name without a link.

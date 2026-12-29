@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from flags import BLOCK, Flag, RUST, delimiters, file_flags, rust_scan, tokens
+from markdown import markdown
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+((?:r#)?\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
@@ -57,6 +58,7 @@ class Piece:
     called_by: list[Call] = field(default_factory=list)
     editor_href: str | None = None
     disk_changed: bool = False
+    preview: str | None = None
 
     @property
     def added(self):
@@ -272,6 +274,8 @@ def pieces(repo, base, head, notes, sources=None):
         flagged = {f.no for f in flags if f.no is not None}
         touched = {owner[no] for no in added.keys() | removed.keys() | flagged if no in owner}
         rest = Piece(path, '', new_file)
+        if source is not None and path.lower().endswith('.md'):
+            rest.preview = markdown(text, set(added))
         parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
         old_no = 1
         for no in range(1, len(text) + 2):
@@ -330,8 +334,9 @@ html{color-scheme:light}:root{--bg:#f6f6f7;--card:#fff;--fg:#1c1c1e;--dim:#6e6e7
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
 main{max-width:1400px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
 .dim,.sum{color:var(--dim)}.flow{margin:20px 0 0}.flow b{font-weight:600}
-.columns{display:none;gap:8px;margin-top:16px}.columns button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
-.columns [aria-pressed="true"]{border-color:var(--dim);font-weight:600}
+.columns{display:none;gap:8px;margin-top:16px}.columns button,.views button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+.columns [aria-pressed="true"],.views [aria-pressed="true"]{border-color:var(--dim);font-weight:600}
+.views{display:flex;gap:4px;font-size:13px}
 .rules{margin-top:20px;text-align:left}.rules th,.rules td{padding:6px 12px 6px 0}.rules td{font-weight:normal}.missing{color:#a51e24}
 .level-index{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:20px}.level-index a{color:inherit;text-underline-offset:3px}
 section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{display:flex;gap:12px;align-items:baseline}
@@ -366,6 +371,13 @@ td+td{padding-left:14px;font-weight:600}.note{margin:12px 0 0;color:var(--mark)}
 .add::before,.del::before{position:absolute;top:0;left:45px;user-select:none}
 summary{cursor:pointer;color:var(--dim)}.fn details{margin-top:6px}
 .flags{color:#a51e24;margin:8px 0}.flags ul{margin:0;padding-left:22px}.flagged{box-shadow:inset 3px 0 #b4232b;background:#ffedbf}
+.preview{margin-top:12px;max-width:100%;overflow-x:auto;overflow-wrap:anywhere;line-height:1.6}
+.preview :is(h1,h2,h3,h4,h5,h6,p,ul,ol,blockquote,pre,table){margin:.65em 0}
+.preview .new{border-left:3px solid #38965b;padding-left:12px}
+.preview blockquote{border-left:3px solid var(--line);padding-left:12px;color:var(--dim)}
+.preview pre,.preview code{background:var(--soft);border-radius:4px}
+.preview pre{padding:10px;overflow-x:auto}.preview :is(th,td){border:1px solid var(--line);padding:4px 8px;text-align:left}
+.preview td{font-weight:normal}.preview th{background:var(--soft)}
 '''
 SCRIPT = '''
 const columnButtons = document.querySelectorAll('.columns button');
@@ -408,6 +420,17 @@ for (const box of boxes) {
 }
 updateReadCount();
 const cards = Array.from(document.querySelectorAll('.fn[data-file]'));
+for (const card of cards) {
+    const buttons = card.querySelectorAll('.views button');
+    for (const button of buttons) {
+        button.addEventListener('click', () => {
+            for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
+            for (const panel of card.querySelectorAll('[data-panel]')) {
+                panel.hidden = panel.dataset.panel !== button.dataset.view;
+            }
+        });
+    }
+}
 const pageTitle = document.title;
 const openedForFile = new Set();
 function openForFile(details) {
@@ -606,7 +629,11 @@ def show(piece):
     file_id = hashlib.sha256(piece.path.encode('utf-8')).hexdigest()[:16]
     editor = (f'<a class="act" href="{esc(piece.editor_href)}">VS Code</a>' if piece.editor_href
               else '<span class="dim">file không có trên đĩa</span>')
-    bar = (f'<div class="bar"><strong>{esc(piece.path)}</strong><span class="size">{size}</span>'
+    views = ('<div class="views" role="group" aria-label="Cách xem Markdown">'
+             '<button type="button" data-view="diff" aria-pressed="true">Diff</button>'
+             '<button type="button" data-view="render" aria-pressed="false">Xem bản render</button></div>'
+             if piece.preview is not None else '')
+    bar = (f'<div class="bar"><strong>{esc(piece.path)}</strong><span class="size">{size}</span>{views}'
            f'<a class="act" href="#file-{file_id}" target="_blank" rel="noopener">↗ Tab riêng</a>{editor}</div>')
     head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3>'
     head += call_line('Gọi tới', piece.calls) + call_line('Được gọi từ', piece.called_by)
@@ -616,10 +643,13 @@ def show(piece):
     if piece.stale:
         head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
     body = code(piece)
+    if piece.preview is not None:
+        body = (f'<div data-panel="diff">{body}</div>'
+                f'<div class="preview" data-panel="render" hidden>{piece.preview}</div>')
     if piece.flags:
         rows = flag_rows(piece.flags)
         body = f'<div><div class="flags"><b>Cờ đỏ</b><ul>{rows}</ul></div>{body}</div>'
-    elif piece.level != 1 and not piece.stale:
+    elif piece.preview is None and piece.level != 1 and not piece.stale:
         body = f'<details><summary>Xem code</summary>{body}</details>'
     start = f'<div class="fn" id="fn-{esc(piece.mark)}" data-file="{file_id}">{bar}<div class="fn-body">{head}'
     rows = ''.join('<tr>' + ''.join(f'<td>{esc(part.strip())}</td>' for part in line.split('→', 1)) + '</tr>' for line in piece.say)

@@ -373,6 +373,43 @@ class Decoder(unittest.TestCase):
         self.assertNotIn('vscode:', dd.show(piece))
         self.assertIn('không có trên đĩa', dd.show(piece))
 
+    def test_markdown_renders_the_common_blocks(self):
+        out = dd.markdown(['# Title', '', 'Some **bold**, *slanted* and `a<b` text', 'on two lines.', '',
+                           '- one', '  - inner', '- two', '', '1. first', '', '> quoted', '', '---', '',
+                           '| a | b |', '|---|---|', '| 1 | `x|y` |', '', '```sh', '# not a heading', '<x>', '```'], set())
+        for part in ('<h1>Title</h1>', '<b>bold</b>', '<em>slanted</em>', '<code>a&lt;b</code>', '<ul>', '<ol>',
+                     '<li>inner</li>', '<blockquote>', '<hr>', '<th>a</th>', '<td><code>x|y</code></td>',
+                     '# not a heading', '&lt;x&gt;'):
+            self.assertIn(part, out)
+        self.assertEqual(out.count('<p>'), 2)  # the paragraph and the quote
+
+    def test_markdown_never_runs_or_fetches_anything(self):
+        out = dd.markdown(['<script>alert(1)</script>', '[bad](javascript:alert(1)) [ok](https://a.test/?q="x")',
+                           '![pic](https://a.test/p.png)', '<img src=x onerror=1>'], set())
+        self.assertNotIn('<script', out)
+        self.assertNotIn('<img', out)
+        self.assertNotIn('href="javascript', out)
+        self.assertIn('<a href="https://a.test/?q=&quot;x&quot;"', out)
+
+    def test_markdown_marks_the_blocks_that_changed(self):
+        out = dd.markdown(['# Old', '', 'new words', '', 'old words'], {3})
+        self.assertIn('<div class="new"><p>new words</p></div>', out)
+        self.assertEqual(out.count('class="new"'), 1)
+
+    def test_markdown_copes_with_broken_input(self):
+        for lines in (['```'], ['|'], ['| a |', '|--'], ['- ' * 3000], ['> ' * 3000], ['**' * 3000], ['[' * 3000],
+                      [' ' * n + '- x' for n in range(300)]):
+            self.assertIsInstance(dd.markdown(lines, set()), str)
+
+    def test_a_markdown_card_can_show_the_rendered_file(self):
+        self.write('docs/how.md', '# How\n\nsteps\n')
+        self.commit()
+        shown = dd.show(self.find('docs/how.md', ''))
+        self.assertIn('data-view="render"', shown)
+        self.assertIn('<h1>How</h1>', shown)
+        self.assertIn('<pre class="code', shown)
+        self.assertNotIn('data-view="render"', dd.show(self.find('tests/new.rs', 'n')))
+
     def test_the_page_escapes_code(self):
         self.assertIn('-&gt; &amp;<b class="t">str</b>', dd.page(self.pieces(), {}, 'work'))
 
