@@ -5,10 +5,10 @@ from html import escape
 
 
 HEADING = re.compile(r'^(#{1,6})(?:[ \t]+|$)')
-FENCE = re.compile(r'^(`{3,}|~{3,})')
+FENCE = re.compile(r'^`{3,}(?=[^`]*\Z)|^~{3,}')
 ITEM = re.compile(r'^([ \t]*)([-+*]|[0-9]{1,9}[.)])(?:[ \t]+|$)')
 CELL_RULE = re.compile(r':?-{3,}:?')
-LINK = re.compile(r'(?ai:https?)://[^\s/\\?#][^\s\\]*|#[^\s]+')
+LINK = re.compile(r'(?ai:https?)://[^\s/\\?#][^\s\\]*')
 TICKS = re.compile(r'`+')
 SPECIAL = re.compile(r'`+|\*+|_+|!\[|\[|\\')
 
@@ -135,6 +135,8 @@ def _cells(line):
 def _table_header(lines, i):
     if i + 1 >= len(lines) or '|' not in lines[i] or '|' not in lines[i + 1]:
         return None
+    if _indent(lines[i + 1]) >= 4:
+        return None
     rules = _cells(lines[i + 1])
     if rules and all(CELL_RULE.fullmatch(cell) for cell in rules):
         cells = _cells(lines[i])
@@ -154,6 +156,36 @@ def _rule(text):
     return len(marks) >= 3 and marks.count(marks[0]) == len(marks)
 
 
+def _indent(line):
+    prefix = line[:len(line) - len(line.lstrip(' \t'))]
+    return len(prefix.expandtabs(4))
+
+
+def _dedent(line, width):
+    pos = column = 0
+    while column < width and pos < len(line) and line[pos] in ' \t':
+        column += 4 - column % 4 if line[pos] == '\t' else 1
+        pos += 1
+    return ' ' * max(0, column - width) + line[pos:]
+
+
+def _fenced(lines, i, marker, container, indent):
+    body = []
+    i += 1
+    while i < len(lines):
+        line = lines[i]
+        spaces = _indent(line)
+        if spaces < container and line.strip():
+            break  # An unclosed fence ends with its list item.
+        stripped = line.strip()
+        if spaces <= container + 3 and stripped.startswith(marker) and not stripped.strip(marker[0]):
+            i += 1
+            break
+        body.append(_dedent(line, indent))
+        i += 1
+    return '<pre><code>' + escape('\n'.join(body)) + '</code></pre>', i
+
+
 def _list(lines, i):
     out = []
     stack = []
@@ -165,29 +197,44 @@ def _list(lines, i):
             continue
         item = ITEM.match(line)
         if not item:
-            prefix = line[:len(line) - len(line.lstrip())]
-            if len(prefix.expandtabs(4)) > stack[-1][0]:
+            indent = _indent(line)
+            while stack and indent < stack[-1][2]:
+                out.append(f'</li></{stack.pop()[1]}>')
+            if not stack:
+                break
+            container = stack[-1][2]
+            if indent <= container + 3 and (fence := FENCE.match(line.strip())):
+                block, i = _fenced(lines, i, fence[0], container, indent)
+                out.append(block)
+            else:
                 out.extend((' ', _inline(line.strip())))
                 i += 1
-                end = i
-                continue
-            break
+            end = i
+            continue
         if _rule(line.strip()):
             break
         indent = len(item[1].expandtabs(4))
         tag = 'ol' if item[2][0].isdigit() else 'ul'
-        if stack and indent <= stack[0][0] and (indent, tag) != stack[0]:
+        if stack and indent <= stack[0][0] and (indent, tag) != stack[0][:2]:
             break
         while stack and (indent < stack[-1][0] or
                          (indent == stack[-1][0] and tag != stack[-1][1])):
             out.append(f'</li></{stack.pop()[1]}>')
         if stack and indent == stack[-1][0]:
             out.append('</li>')
+            stack.pop()
         else:
-            stack.append((indent, tag))
             out.append(f'<{tag}>')
-        out.extend(('<li>', _inline(line[item.end():])))
-        i += 1
+        container = len(line[:item.end()].expandtabs(4))
+        stack.append((indent, tag, container))
+        content = line[item.end():]
+        out.append('<li>')
+        if fence := FENCE.match(content):
+            block, i = _fenced(lines, i, fence[0], container, container)
+            out.append(block)
+        else:
+            out.append(_inline(content))
+            i += 1
         end = i
     while stack:
         out.append(f'</li></{stack.pop()[1]}>')
@@ -203,16 +250,19 @@ def _blocks(lines, added, depth=0):
         if not text:
             i += 1
             continue
-        if fence := FENCE.match(text):
-            marker = fence[0]
+        indent = _indent(lines[i])
+        if indent >= 4:
             i += 1
-            while i < len(lines):
-                closing = lines[i].strip()
-                if closing.startswith(marker) and not closing.strip(marker[0]):
-                    break
+            end = i
+            while i < len(lines) and (not lines[i].strip() or _indent(lines[i]) >= 4):
+                if lines[i].strip():
+                    end = i + 1
                 i += 1
-            block = '<pre><code>' + escape('\n'.join(lines[first + 1:i])) + '</code></pre>'
-            i = min(i + 1, len(lines))
+            i = end
+            body = '\n'.join(_dedent(line, 4) for line in lines[first:i])
+            block = '<pre><code>' + escape(body) + '</code></pre>'
+        elif fence := FENCE.match(text):
+            block, i = _fenced(lines, i, fence[0], 0, indent)
         elif heading := HEADING.match(text):
             tag = 'h' + str(len(heading[1]))
             title = text[heading.end():]
@@ -224,7 +274,7 @@ def _blocks(lines, added, depth=0):
         elif text.startswith('>') and depth < 16:
             # Bound container nesting; excess quote markers remain readable text.
             quoted = []
-            while i < len(lines) and (line := lines[i].lstrip()).startswith('>'):
+            while i < len(lines) and _indent(lines[i]) < 4 and (line := lines[i].lstrip()).startswith('>'):
                 quoted.append(line[1:].removeprefix(' '))
                 i += 1
             block = '<blockquote>' + _blocks(quoted, set(), depth + 1) + '</blockquote>'
@@ -236,7 +286,7 @@ def _blocks(lines, added, depth=0):
         elif header := _table_header(lines, i):
             rows = [_row(header, 'th')]
             i += 2
-            while i < len(lines) and '|' in lines[i]:
+            while i < len(lines) and _indent(lines[i]) < 4 and '|' in lines[i]:
                 rows.append(_row(_cells(lines[i]), 'td'))
                 i += 1
             block = '<table>' + ''.join(rows) + '</table>'
@@ -244,7 +294,7 @@ def _blocks(lines, added, depth=0):
             i += 1
             while i < len(lines):
                 line = lines[i].strip()
-                if (not line or line.startswith('>') or HEADING.match(line) or FENCE.match(line)
+                if (not line or _indent(lines[i]) >= 4 or line.startswith('>') or HEADING.match(line) or FENCE.match(line)
                         or _rule(line) or ITEM.match(lines[i]) or _table_header(lines, i)):
                     break
                 i += 1

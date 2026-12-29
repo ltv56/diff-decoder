@@ -5,7 +5,7 @@ python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [
 notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}], flags [{pattern, text, path}], rules_checked [{text, test, broken_on}].
 Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names only. 0 is "nobody sorted this yet".
 """
-import argparse, ast, fnmatch, hashlib, html, io, json, re, subprocess
+import argparse, ast, fnmatch, hashlib, html, io, json, os, re, stat, subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import groupby, islice, pairwise
@@ -31,6 +31,17 @@ class Line:
     text: str
     old_no: int | None = None
     hunk: int | None = None
+
+
+@dataclass
+class FilePatch:
+    path: bytes
+    new_file: bool = False
+    deleted: bool = False
+    binary: bool = False
+    lines: list[Line] = field(default_factory=list)
+    additions: int = 0
+    removals: int = 0
 
 
 @dataclass(frozen=True)
@@ -59,6 +70,7 @@ class Piece:
     editor_href: str | None = None
     disk_changed: bool = False
     preview: str | None = None
+    binary: bool = False
 
     @property
     def added(self):
@@ -85,9 +97,47 @@ def lines_of(text):
     return lines[:-1] if lines and lines[-1] == '' else lines
 
 
+def disk_path(root: Path, path: str) -> Path | None:
+    parts = path.split('/')
+    if path.startswith('/') or '..' in parts or '\x00' in path:
+        return None
+    if os.name == 'nt':
+        if '\\' in path or ':' in path:
+            return None
+        for part in parts:
+            if part in ('', '.'):
+                continue
+            if hasattr(os.path, 'isreserved'):
+                reserved = os.path.isreserved(part)
+            else:
+                reserved = part.endswith(('.', ' ')) or Path(part).is_reserved()
+            if reserved:
+                return None
+    return root / path
+
+
+def editor_file(root, path):
+    target = disk_path(root, path)
+    if target is None or target == root:
+        return None
+    # A checkout can contain symlinks or Windows junctions pointing outside it.
+    current = root
+    try:
+        for part in target.relative_to(root).parts:
+            current /= part
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+        if stat.S_ISREG(info.st_mode):
+            return quote(target.as_posix().lstrip('/'), safe='/:')
+    except OSError:
+        pass
+    return None
+
+
 def rust_sources(repo, head):
     blobs = {}
-    for entry in git(repo, 'ls-tree', '-rz', head).split('\0'):
+    for entry in git_bytes(repo, 'ls-tree', '-rz', head).decode('utf-8', 'surrogateescape').split('\0'):
         info, _, path = entry.partition('\t')
         if path.endswith('.rs') and info.startswith('100'):
             blobs[path] = info.split()[2]
@@ -120,30 +170,41 @@ def check_rules(repo, head, notes, sources=None):
 
 
 def changes(repo, base, head):
-    """For each file, map added lines to their hunk start and hunk starts to removed text."""
+    """Keep changed rows in patch order, including their old and new line numbers."""
     files, left, right = [], 0, 0
-    patch = git(repo, 'diff', *DIFF_OPTIONS, '-U0', '--src-prefix=a/', '--dst-prefix=b/',
-                '--inter-hunk-context=0', f'{base}...{head}', '--')
-    for line in patch.split('\n'):
+    patch = git_bytes(repo, 'diff', *DIFF_OPTIONS, '-U0', '--src-prefix=a/', '--dst-prefix=b/',
+                      '--submodule=short', '--ignore-submodules=none', '--inter-hunk-context=0',
+                      f'{base}...{head}', '--')
+    for raw in patch.split(b'\n'):
+        line = raw.decode('utf-8', 'replace')
         # Counted, because a removed SQL comment looks like a file header.
         if left and line.startswith('-'):
             left -= 1
-            files[-1][3].setdefault(at, []).append(line[1:].rstrip('\r'))
+            file.lines.append(Line(None, '-', line[1:].rstrip('\r'), old_no=old_no, hunk=at))
+            old_no += 1
         elif right and line.startswith('+'):
             right -= 1
-            files[-1][2][no] = at
+            file.lines.append(Line(no, '+', line[1:].rstrip('\r'), hunk=at))
             no += 1
         elif line.startswith('diff --git '):
             # With renames off, the two paths differ only in the a/ and b/ prefixes.
-            header = line.removeprefix('diff --git ')
+            header = raw.removeprefix(b'diff --git ')
             path = header[len(header) // 2 + 1:]
-            if path.startswith('"'):
-                path = ast.literal_eval(path)
-            files.append([path[2:], False, {}, {}])
-        elif line.startswith('new file'):
-            files[-1][1] = True
+            if path.startswith(b'"'):
+                path = ast.literal_eval(path.decode('latin1')).encode('latin1')
+            file = FilePatch(path[2:])
+            files.append(file)
+        elif line.startswith('new file mode '):
+            file.new_file = True
+        elif line.startswith('deleted file mode '):
+            file.deleted = True
+        elif line.startswith('Binary files '):
+            file.binary = True
         elif m := HUNK.match(line):
             left, right = (int(n) if n is not None else 1 for n in (m[2], m[4]))
+            file.removals += left
+            file.additions += right
+            old_no = int(m[1])
             no = int(m[3])
             at = no if right else no + 1
     return files
@@ -239,6 +300,59 @@ def link_calls(found, sources):
             target.called_by.append(Call(caller.name, caller.mark, sure))
 
 
+def split_patch(patch, path, source, flag_rules):
+    new_file = patch.new_file
+    if source is None and not (patch.deleted or patch.binary):
+        piece = Piece(path, '', new_file, lines=patch.lines)
+        content = ''.join(line.text + '\n' for line in patch.lines if line.kind == '+')
+        piece.hash = hashlib.sha256(content.encode('utf-8')).hexdigest()[:12]
+        return [piece]
+
+    text = lines_of(source) if source is not None else []
+    added = {line.no: line.hunk for line in patch.lines if line.kind == '+'}
+    removed = defaultdict(list)
+    for line in patch.lines:
+        if line.kind == '-':
+            removed[line.hunk].append(line.text)
+    spans = functions(text) if path.endswith('.rs') else []
+    owner = {no: k for k, (_, first, last) in enumerate(spans) for no in range(first, last + 1)}
+    # A note covers every function with the same name, even unchanged ones.
+    hashes = defaultdict(hashlib.sha256)
+    for no, line in enumerate(text, 1):
+        name = spans[owner[no]][0] if no in owner else ''
+        hashes[name].update((line + '\n').encode('utf-8'))
+    flags = list(file_flags(path, new_file, text, added, removed, flag_rules))
+    flagged = {f.no for f in flags if f.no is not None}
+    touched = {owner[no] for no in added.keys() | removed.keys() | flagged if no in owner}
+    rest = Piece(path, '', new_file, binary=patch.binary)
+    if source is not None and path.lower().endswith('.md'):
+        rest.preview = markdown(text, set(added))
+    parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
+    old_no = 1
+    for no in range(1, len(text) + 2):
+        piece = parts.get(owner.get(no), rest)
+        for lost in removed.get(no, ()):
+            piece.lines.append(Line(None, '-', lost, old_no=old_no, hunk=no))
+            old_no += 1
+        if no <= len(text):
+            if no in added:
+                piece.lines.append(Line(no, '+', text[no - 1], hunk=added[no]))
+            else:
+                if no in flagged or piece is not rest:
+                    piece.lines.append(Line(no, ' ', text[no - 1], old_no=old_no))
+                old_no += 1
+    file_piece = rest if rest.lines or not parts else next(iter(parts.values()))
+    for flag in flags:
+        piece = parts.get(owner.get(flag.no), rest) if flag.no is not None else file_piece
+        piece.flags.append(flag)
+    result = []
+    for piece in [rest, *parts.values()]:
+        if piece.lines or not (added or removed):
+            piece.hash = hashes[piece.name].hexdigest()[:12]
+            result.append(piece)
+    return result
+
+
 def pieces(repo, base, head, notes, sources=None):
     rules, descriptions = notes.get('rules', []), notes.get('functions', [])
     for entry in [*rules, *descriptions]:
@@ -251,59 +365,33 @@ def pieces(repo, base, head, notes, sources=None):
     if root is not None:
         dirty = set(git(repo, 'diff', *DIFF_OPTIONS, '--name-only', '-z', head, '--').split('\0'))
     found = []
-    for path, new_file, added, removed in changes(repo, base, head):
-        if path.endswith('.rs') and sources is None:
-            sources = rust_sources(repo, head)
-        try:
-            source = sources[path] if sources and path in sources else git(repo, 'show', f'{head}:{path}')
-        except ValueError:
-            source = None  # the file was deleted
-        text = lines_of(source) if source is not None else []
-        disk_path = root / path if root is not None else None
-        editor_path = None
-        if disk_path is not None and disk_path.is_file():
-            editor_path = quote(disk_path.as_posix().lstrip('/'), safe='/:')
-        spans = functions(text) if path.endswith('.rs') else []
-        owner = {no: k for k, (_, first, last) in enumerate(spans) for no in range(first, last + 1)}
-        # A note covers every function with the same name, even unchanged ones.
-        hashes = defaultdict(hashlib.sha256)
-        for no, line in enumerate(text, 1):
-            name = spans[owner[no]][0] if no in owner else ''
-            hashes[name].update((line + '\n').encode('utf-8'))
-        flags = list(file_flags(path, new_file, text, added, removed, notes.get('flags', [])))
-        flagged = {f.no for f in flags if f.no is not None}
-        touched = {owner[no] for no in added.keys() | removed.keys() | flagged if no in owner}
-        rest = Piece(path, '', new_file)
-        if source is not None and path.lower().endswith('.md'):
-            rest.preview = markdown(text, set(added))
-        parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
-        old_no = 1
-        for no in range(1, len(text) + 2):
-            piece = parts.get(owner.get(no), rest)
-            for lost in removed.get(no, ()):
-                piece.lines.append(Line(None, '-', lost, old_no=old_no, hunk=no))
-                old_no += 1
-            if no <= len(text):
-                if no in added:
-                    piece.lines.append(Line(no, '+', text[no - 1], hunk=added[no]))
-                else:
-                    if no in flagged or piece is not rest:
-                        piece.lines.append(Line(no, ' ', text[no - 1], old_no=old_no))
-                    old_no += 1
-        file_piece = rest if rest.lines or not parts else next(iter(parts.values()))
-        for flag in flags:
-            piece = parts.get(owner.get(flag.no), rest) if flag.no is not None else file_piece
-            piece.flags.append(flag)
-        for piece in [rest, *parts.values()]:
-            if piece.lines or not (added or removed):
-                piece.hash = hashes[piece.name].hexdigest()[:12]
-                if editor_path is not None:
-                    line = next((line.no for line in piece.lines if line.kind == '+'), None)
-                    if line is None:
-                        line = next((line.hunk for line in piece.lines if line.kind == '-'), 1)
-                    piece.editor_href = f'vscode://file/{editor_path}:{line}'
-                    piece.disk_changed = path in dirty or source is None
-                found.append(piece)
+    for patch in changes(repo, base, head):
+        path = patch.path.decode('utf-8', 'backslashreplace')
+        readable_path = path.encode('utf-8') == patch.path
+        source = None
+        if not patch.deleted and not patch.binary and readable_path:
+            if path.endswith('.rs') and sources is None:
+                sources = rust_sources(repo, head)
+            if sources and path in sources:
+                source = sources[path]
+            else:
+                try:
+                    source = git(repo, 'cat-file', 'blob', f'{head}:{path}')
+                except (ValueError, OSError):
+                    pass  # The patch still has both sides of every change.
+        cards = split_patch(patch, path, source, notes.get('flags', []))
+        counts = sum(card.added for card in cards), sum(card.removed for card in cards)
+        if counts != (patch.additions, patch.removals):
+            raise ValueError(f'{path}: cards show +{counts[0]} -{counts[1]}, '
+                             f'patch has +{patch.additions} -{patch.removals}')
+        editor_path = editor_file(root, path) if root is not None and readable_path else None
+        for piece in cards:
+            if editor_path is not None:
+                line = next((row.no if row.kind == '+' else row.hunk
+                             for row in piece.lines if row.kind != ' '), 1)
+                piece.editor_href = f'vscode://file/{editor_path}:{line}'
+                piece.disk_changed = path in dirty or patch.deleted or (source is None and not patch.binary)
+        found.extend(cards)
     seen = defaultdict(int)
     for piece in found:
         shown = json.dumps([piece.path, piece.name, [(l.kind, l.text) for l in piece.lines]])
@@ -419,6 +507,18 @@ for (const box of boxes) {
     });
 }
 updateReadCount();
+window.addEventListener('storage', event => {
+    try {
+        if (event.storageArea !== localStorage) return;
+        for (const box of boxes) {
+            const key = 'dd:' + box.dataset.mark;
+            if (event.key === null || event.key === key) {
+                box.checked = localStorage.getItem(key) === '1';
+            }
+        }
+        updateReadCount();
+    } catch {}
+});
 const cards = Array.from(document.querySelectorAll('.fn[data-file]'));
 for (const card of cards) {
     const buttons = card.querySelectorAll('.views button');
@@ -571,7 +671,8 @@ def code(piece):
     kinds = {'+': 'add', '-': 'del', ' ': ''}
     flagged = {flag.no for flag in piece.flags if flag.no is not None}
     present = {line.kind for line in piece.lines}
-    sides = len(present) > 1 or ' ' in present
+    # Firefox clamps explicit grid row numbers on very long diffs.
+    sides = len(piece.lines) <= 9999 and (len(present) > 1 or ' ' in present)
     texts = iter(_colour_piece(piece.lines) if piece.path.endswith('.rs')
                  else (esc(line.text) for line in piece.lines))
     rows = []
@@ -642,14 +743,14 @@ def show(piece):
         head += '<p class="note">Số dòng có thể lệch vì file trên đĩa khác với phiên bản đang được xem.</p>'
     if piece.stale:
         head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
-    body = code(piece)
+    body = '<p>Git coi đây là file nhị phân, không hiện nội dung.</p>' if piece.binary else code(piece)
     if piece.preview is not None:
         body = (f'<div data-panel="diff">{body}</div>'
                 f'<div class="preview" data-panel="render" hidden>{piece.preview}</div>')
     if piece.flags:
         rows = flag_rows(piece.flags)
         body = f'<div><div class="flags"><b>Cờ đỏ</b><ul>{rows}</ul></div>{body}</div>'
-    elif piece.preview is None and piece.level != 1 and not piece.stale:
+    elif piece.preview is None and not piece.binary and piece.level != 1 and not piece.stale:
         body = f'<details><summary>Xem code</summary>{body}</details>'
     start = f'<div class="fn" id="fn-{esc(piece.mark)}" data-file="{file_id}">{bar}<div class="fn-body">{head}'
     rows = ''.join('<tr>' + ''.join(f'<td>{esc(part.strip())}</td>' for part in line.split('→', 1)) + '</tr>' for line in piece.say)

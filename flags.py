@@ -24,8 +24,9 @@ class Region:
 
 
 RUST = re.compile(
-    r'\s+|//[^\n]*|/\*|(?:br|r)(?P<hash>\#*)"(?s:.*?)"(?P=hash)|'
-    r'"(?:\\[\s\S]|[^"\\])*"|\'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^\'\\\n])\'|r#\w+|\w+|.')
+    r'\s+|//[^\n]*|/\*|(?:br|r)(?P<hash>\#*)"(?P<raw>(?s:.*?))(?:"(?P=hash)|\Z)|'
+    r'"(?P<string>(?:\\(?:[\s\S]|\Z)|[^"\\])*)(?:"|\Z)|'
+    r'\'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.)|[^\'\\\n])\'|r#\w+|\w+|.')
 SQL = re.compile(
     r"""\s+|--[^\r\n]*|/\*|'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`|\[[^\]]*\]|\w+|.""")
 BLOCK = re.compile(r'/\*|\*/')
@@ -105,9 +106,10 @@ def delimiters(words):
 
 
 def literal_regions(word, no, macro):
-    quote = word.index('"')
-    body = word[quote + 1:word.rindex('"')]
-    if quote == 0:
+    match = RUST.fullmatch(word)
+    body = match['raw']
+    if body is None:
+        body = match['string']
         # CR ends a SQL line comment without advancing the Rust source line.
         escapes = {'n': '\r', 'r': '\r', 't': '\t', '"': '"', "'": "'", '\\': '\\'}
         body = re.sub(r"""\\([nrt"'\\])""", lambda m: escapes[m[1]], body)
