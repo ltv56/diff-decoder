@@ -339,8 +339,19 @@ class Decoder(unittest.TestCase):
         self.assertIn('<b class="k">fn</b>', dd.show(self.find('src/a.rs', 'kept')))
         self.assertNotIn('<b class=', dd.code(dd.Piece('notes.md', '', True, lines=[dd.Line(1, '+', 'fn main')])))
 
+    def test_each_card_opens_its_whole_file_in_a_new_tab(self):
+        out = dd.page(self.pieces(), {}, 'work')
+        files = re.findall(r'<div class="fn" id="fn-[0-9a-f]+" data-file="([0-9a-f]+)">', out)
+        links = re.findall(r'<a class="act" href="#file-([0-9a-f]+)" target="_blank"', out)
+        self.assertEqual(len(files), len(self.pieces()))
+        self.assertEqual(links, files)
+        paths = [p.path for p in self.pieces()]
+        self.assertEqual(len(set(files)), len(set(paths)))
+        self.assertGreater(len(paths), len(set(paths)))
+        self.assertIn("startsWith('#file-')", out)
+
     def test_the_page_escapes_code(self):
-        self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
+        self.assertIn('-&gt; &amp;<b class="t">str</b>', dd.page(self.pieces(), {}, 'work'))
 
 
 if __name__ == '__main__':

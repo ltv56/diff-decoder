@@ -315,6 +315,12 @@ section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{
 .warn h2{color:var(--mark)}.fn{margin-top:16px;background:var(--card);border:1px solid var(--line);border-radius:10px}
 .bar{position:sticky;top:0;z-index:1;display:flex;align-items:baseline;justify-content:space-between;gap:4px 16px;flex-wrap:wrap;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
 .bar strong{overflow-wrap:anywhere}.bar .size{color:var(--dim);white-space:nowrap}
+.bar .act{color:inherit;font-size:13px;white-space:nowrap;text-underline-offset:2px}
+.file-view main{max-width:none}
+.file-view main>section{margin-top:0;border:0;padding:0}
+.file-view main>section:not(:has(.fn:not([hidden]))),
+.file-view main>section>:is(.head,.sum),.file-view main>section>details>summary,
+.file-view main>:is(.flow,.level-index,.rules){display:none}
 .fn-body{padding:12px 16px 16px}.fn h3{font-size:16px;margin:0;font-weight:600}.where{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
 .where a{color:inherit;text-underline-offset:2px}
 .say{margin-top:8px;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%}td{vertical-align:top;padding:6px 0;border-bottom:1px solid var(--line)}
@@ -377,6 +383,14 @@ for (const box of boxes) {
     });
 }
 updateReadCount();
+const cards = Array.from(document.querySelectorAll('.fn[data-file]'));
+const pageTitle = document.title;
+const openedForFile = new Set();
+function openForFile(details) {
+    if (details.open) return;
+    details.open = true;
+    openedForFile.add(details);
+}
 function revealTarget() {
     const target = document.getElementById(location.hash.slice(1));
     if (!target) return;
@@ -385,8 +399,24 @@ function revealTarget() {
     }
     target.scrollIntoView();
 }
-window.addEventListener('hashchange', revealTarget);
-if (location.hash) revealTarget();
+function showHash() {
+    const file = location.hash.startsWith('#file-') ? location.hash.slice(6) : '';
+    const selected = cards.find(card => card.dataset.file === file);
+    document.documentElement.classList.toggle('file-view', Boolean(selected));
+    document.title = selected ? selected.querySelector('.bar strong').textContent : pageTitle;
+    for (const details of openedForFile) details.open = false;
+    openedForFile.clear();
+    for (const card of cards) {
+        card.hidden = Boolean(selected) && card.dataset.file !== file;
+        if (!selected || card.hidden) continue;
+        const group = card.closest('details');
+        if (group) openForFile(group);
+        for (const details of card.querySelectorAll('details')) openForFile(details);
+    }
+    if (!selected) revealTarget();
+}
+window.addEventListener('hashchange', showHash);
+showHash();
 '''
 
 
@@ -549,7 +579,9 @@ def call_line(label, calls):
 
 def show(piece):
     size = f'+{piece.added} dòng mới · −{piece.removed} dòng bỏ'
-    bar = f'<div class="bar"><strong>{esc(piece.path)}</strong><span class="size">{size}</span></div>'
+    file_id = hashlib.sha256(piece.path.encode('utf-8')).hexdigest()[:16]
+    bar = (f'<div class="bar"><strong>{esc(piece.path)}</strong><span class="size">{size}</span>'
+           f'<a class="act" href="#file-{file_id}" target="_blank" rel="noopener">↗ Tab riêng</a></div>')
     head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3>'
     head += call_line('Gọi tới', piece.calls) + call_line('Được gọi từ', piece.called_by)
     head += f'<label class="dim"><input type="checkbox" data-mark="{esc(piece.mark)}" autocomplete="off"> Đã đọc</label>'
@@ -561,7 +593,7 @@ def show(piece):
         body = f'<div><div class="flags"><b>Cờ đỏ</b><ul>{rows}</ul></div>{body}</div>'
     elif piece.level != 1 and not piece.stale:
         body = f'<details><summary>Xem code</summary>{body}</details>'
-    start = f'<div class="fn" id="fn-{esc(piece.mark)}">{bar}<div class="fn-body">{head}'
+    start = f'<div class="fn" id="fn-{esc(piece.mark)}" data-file="{file_id}">{bar}<div class="fn-body">{head}'
     rows = ''.join('<tr>' + ''.join(f'<td>{esc(part.strip())}</td>' for part in line.split('→', 1)) + '</tr>' for line in piece.say)
     table = f'<table>{rows}</table>' if rows else ''
     note = f'<p class="note"><b>Để ý:</b> {esc(piece.note)}</p>' if piece.note else ''
