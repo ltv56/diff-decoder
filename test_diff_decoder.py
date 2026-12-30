@@ -1,4 +1,6 @@
-import json, os, re, subprocess, sys, tempfile, unittest
+import html
+import json, os, re, subprocess, sys, tempfile, unittest, urllib.parse
+from pathlib import Path
 
 import diff_decoder as dd
 
@@ -280,8 +282,136 @@ class Decoder(unittest.TestCase):
         self.assertIn('.add::before{content:"+"', css)
         self.assertIn('.del::before{content:"−"', css)
 
+    def rows(self, piece):
+        """(class, row in the two-column view, line number) for every code line on the page."""
+        return re.findall(r'<span class="([^"]*)" style="--r:(\d+)"><i>(\d*)</i>', dd.show(piece))
+
+    def test_the_old_and_new_line_sit_in_the_same_row(self):
+        kept = self.find('src/a.rs', 'kept')
+        self.assertEqual(self.rows(kept), [('', '1', '4'), ('twin', '1', '3'), ('del', '2', '4'), ('add', '2', '5'),
+                                           ('', '3', '6'), ('twin', '3', '5')])
+        self.assertIn('<pre class="code sides">', dd.show(kept))
+
+    def test_lines_changed_far_apart_are_not_put_side_by_side(self):
+        self.git('checkout', '-q', 'main')
+        self.write('far.txt', 'a\nb\nc\nd\ne\n')
+        self.commit()
+        self.git('checkout', '-q', 'work')
+        self.git('merge', '-q', '--no-edit', 'main')
+        self.write('far.txt', 'b\nc\nd\ne\nf\n')
+        self.commit()
+        rows = self.rows(self.find('far.txt', ''))
+        self.assertEqual([(kind, number) for kind, _, number in rows], [('del', '1'), ('add', '5')])
+        self.assertNotEqual(rows[0][1], rows[1][1])
+
+    def test_a_file_that_is_all_new_stays_in_one_column(self):
+        shown = dd.show(self.find('tests/new.rs', 'n'))
+        self.assertIn('<pre class="code">', shown)
+        self.assertNotIn('twin', shown)
+
+    def test_each_piece_is_a_card_and_the_columns_can_be_switched(self):
+        out = dd.page(self.pieces(), {}, 'work')
+        self.assertEqual(out.count('<div class="bar">'), len(self.pieces()))
+        self.assertIn('data-cols="1"', out)
+        self.assertIn('data-cols="2"', out)
+        self.assertIn('dd:cols', out)
+        self.assertNotIn('max-height', out)
+
+    def test_rust_is_coloured_and_still_escaped(self):
+        text = 'pub fn f<\'a>(x: &\'a str) -> Vec<u32> { g("<b> // no", \'"\') } // <done>'
+        out = dd.colour([text])[0]
+        self.assertIn('<b class="k">pub</b>', out)
+        self.assertIn('<b class="f">f</b>', out)
+        self.assertIn('<b class="t">Vec</b>', out)
+        self.assertIn('<b class="s">&quot;&lt;b&gt; // no&quot;</b>', out)
+        self.assertIn('<b class="c">// &lt;done&gt;</b>', out)
+        self.assertNotIn('<done>', out)
+        self.assertEqual(html.unescape(re.sub(r'<[^>]+>', '', out)), text)
+
+    def test_colour_keeps_every_line_of_a_long_comment_or_string(self):
+        lines = ['/* a /* nested */', 'still comment */ let x = r#"one', '', 'two"#;']
+        out = dd.colour(lines)
+        self.assertEqual([html.unescape(re.sub(r'<[^>]+>', '', line)) for line in out], lines)
+        self.assertTrue(out[1].startswith('<b class="c">still comment */</b>'))
+        self.assertIn('<b class="k">let</b>', out[1])
+        self.assertEqual(out[3].split('</b>')[0], '<b class="s">two&quot;#')
+
+    def test_only_rust_files_are_coloured(self):
+        self.assertIn('<b class="k">fn</b>', dd.show(self.find('src/a.rs', 'kept')))
+        self.assertNotIn('<b class=', dd.code(dd.Piece('notes.md', '', True, lines=[dd.Line(1, '+', 'fn main')])))
+
+    def test_each_card_opens_its_whole_file_in_a_new_tab(self):
+        out = dd.page(self.pieces(), {}, 'work')
+        files = re.findall(r'<div class="fn" id="fn-[0-9a-f]+" data-file="([0-9a-f]+)">', out)
+        links = re.findall(r'<a class="act" href="#file-([0-9a-f]+)" target="_blank"', out)
+        self.assertEqual(len(files), len(self.pieces()))
+        self.assertEqual(links, files)
+        paths = [p.path for p in self.pieces()]
+        self.assertEqual(len(set(files)), len(set(paths)))
+        self.assertGreater(len(paths), len(set(paths)))
+        self.assertIn("startsWith('#file-')", out)
+
+    def editor_links(self):
+        return {(p.path, p.name): re.findall(r'<a class="act" href="(vscode://file/[^"]+)"', dd.show(p)) for p in self.pieces()}
+
+    def test_each_card_opens_the_editor_at_its_first_change(self):
+        links = self.editor_links()
+        root = urllib.parse.quote(Path(self.dir.name).resolve().as_posix().lstrip('/'), safe='/:')
+        self.assertEqual(links['src/a.rs', 'kept'], [f'vscode://file/{root}/src/a.rs:5'])
+        self.assertTrue(links['src/đặt lịch.sql', ''][0].endswith('/src/%C4%91%E1%BA%B7t%20l%E1%BB%8Bch.sql:1'))
+        self.assertNotIn('Số dòng có thể lệch', dd.page(self.pieces(), {}, 'work'))
+
+    def test_the_card_warns_when_the_file_on_disk_differs(self):
+        self.write('src/a.rs', 'changed on disk\n')
+        shown = {(p.path, p.name): dd.show(p) for p in self.pieces()}
+        self.assertIn('Số dòng có thể lệch', shown['src/a.rs', 'kept'])
+        self.assertNotIn('Số dòng có thể lệch', shown['tests/new.rs', 'n'])
+
+    def test_a_file_missing_from_disk_has_no_editor_link(self):
+        os.remove(os.path.join(self.dir.name, 'tests', 'new.rs'))
+        piece = self.find('tests/new.rs', 'n')
+        self.assertNotIn('vscode:', dd.show(piece))
+        self.assertIn('không có trên đĩa', dd.show(piece))
+
+    def test_markdown_renders_the_common_blocks(self):
+        out = dd.markdown(['# Title', '', 'Some **bold**, *slanted* and `a<b` text', 'on two lines.', '',
+                           '- one', '  - inner', '- two', '', '1. first', '', '> quoted', '', '---', '',
+                           '| a | b |', '|---|---|', '| 1 | `x|y` |', '', '```sh', '# not a heading', '<x>', '```'], set())
+        for part in ('<h1>Title</h1>', '<b>bold</b>', '<em>slanted</em>', '<code>a&lt;b</code>', '<ul>', '<ol>',
+                     '<li>inner</li>', '<blockquote>', '<hr>', '<th>a</th>', '<td><code>x|y</code></td>',
+                     '# not a heading', '&lt;x&gt;'):
+            self.assertIn(part, out)
+        self.assertEqual(out.count('<p>'), 2)  # the paragraph and the quote
+
+    def test_markdown_never_runs_or_fetches_anything(self):
+        out = dd.markdown(['<script>alert(1)</script>', '[bad](javascript:alert(1)) [ok](https://a.test/?q="x")',
+                           '![pic](https://a.test/p.png)', '<img src=x onerror=1>'], set())
+        self.assertNotIn('<script', out)
+        self.assertNotIn('<img', out)
+        self.assertNotIn('href="javascript', out)
+        self.assertIn('<a href="https://a.test/?q=&quot;x&quot;"', out)
+
+    def test_markdown_marks_the_blocks_that_changed(self):
+        out = dd.markdown(['# Old', '', 'new words', '', 'old words'], {3})
+        self.assertIn('<div class="new"><p>new words</p></div>', out)
+        self.assertEqual(out.count('class="new"'), 1)
+
+    def test_markdown_copes_with_broken_input(self):
+        for lines in (['```'], ['|'], ['| a |', '|--'], ['- ' * 3000], ['> ' * 3000], ['**' * 3000], ['[' * 3000],
+                      [' ' * n + '- x' for n in range(300)]):
+            self.assertIsInstance(dd.markdown(lines, set()), str)
+
+    def test_a_markdown_card_can_show_the_rendered_file(self):
+        self.write('docs/how.md', '# How\n\nsteps\n')
+        self.commit()
+        shown = dd.show(self.find('docs/how.md', ''))
+        self.assertIn('data-view="render"', shown)
+        self.assertIn('<h1>How</h1>', shown)
+        self.assertIn('<pre class="code', shown)
+        self.assertNotIn('data-view="render"', dd.show(self.find('tests/new.rs', 'n')))
+
     def test_the_page_escapes_code(self):
-        self.assertIn('-&gt; &amp;str', dd.page(self.pieces(), {}, 'work'))
+        self.assertIn('-&gt; &amp;<b class="t">str</b>', dd.page(self.pieces(), {}, 'work'))
 
 
 if __name__ == '__main__':

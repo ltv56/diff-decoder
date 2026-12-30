@@ -23,6 +23,14 @@ Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 test nam
 The index at the top links to each non-empty level and shows its item and changed-line counts.
 Functions are recognised in Rust files; other files are shown as one piece.
 
+Each piece has its own card. On wide screens, changes appear in old and new columns. Cards with more than 9,999 diff rows use one column. Use the switch above the cards to read the other cards in one column too. Rust code has syntax colouring.
+
+When the head file cannot be read, the card shows the changed lines from Git's patch. If Git treats a file as binary, its card says so.
+
+**Tab riêng** opens just that file in a new tab. **VS Code** opens the file on disk at its first change. The card warns you if the disk copy differs from the reviewed version and the line number may be off.
+
+Markdown cards start in **Diff**. Choose **Xem bản render** to read the whole file at `--head`. A green bar marks each block with added lines. Images appear as alt text.
+
 Each changed Rust function lists the changed functions it calls and those that call it.
 The tool matches names only, so it can link to the wrong function or miss a call.
 When several changed functions share a name, the page shows the name without a link.
@@ -30,7 +38,7 @@ When several changed functions share a name, the page shows the name without a l
 Run `python diff_decoder.py <repo> --base main --hashes` to print the hash, path and function name for each piece, separated by tabs. This writes no page.
 Copy the hash into the optional `hash` field of a `functions` entry. If the code changes, the page marks the description as old and shows the code.
 
-Use the checkbox to mark a piece as read. Your browser remembers the check until the code shown in that piece changes.
+Use the checkbox to mark a piece as read. Your browser remembers the check until the code shown in that piece changes. Open tabs that share browser storage update their checkboxes and read counts together.
 
 Each optional `rules_checked` entry pairs a rule with a Rust test name, optionally qualified by its enclosing modules in the file.
 The table checks all Rust files at `--head`. A match only means the test exists. It may fail or never run, and an `#[ignore]` test still counts.

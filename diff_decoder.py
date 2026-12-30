@@ -5,13 +5,19 @@ python diff_decoder.py <repo> [--base main] [--head HEAD] [--notes notes.json] [
 notes.json (all optional): title, flow [steps], rules [{path, level, unless}], functions [{path, fn, level, say [lines], note, hash}], flags [{pattern, text, path}], rules_checked [{text, test, broken_on}].
 Levels: 1 read the code, 2 read the description, 3 try it in the app, 4 names only. 0 is "nobody sorted this yet".
 """
-import argparse, fnmatch, hashlib, html, io, json, re, subprocess
+import argparse, ast, fnmatch, hashlib, html, io, json, os, re, stat, subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from flags import Flag, RUST, delimiters, file_flags, rust_scan, tokens
+from itertools import groupby, islice, pairwise
+from pathlib import Path
+from urllib.parse import quote
+
+from flags import BLOCK, Flag, RUST, delimiters, file_flags, rust_scan, tokens
+from markdown import markdown
 
 FN = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+((?:r#)?\w+)')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+DIFF_OPTIONS = ('--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative')
 FLAG_ORDER = {kind: rank for rank, kind in enumerate((
     'no-where', 'sql-format', 'migration', 'test-removed', 'test-ignored',
     'dependency', 'custom', 'panic', 'unsafe',
@@ -23,6 +29,19 @@ class Line:
     no: int | None
     kind: str  # '+', '-' or ' '
     text: str
+    old_no: int | None = None
+    hunk: int | None = None
+
+
+@dataclass
+class FilePatch:
+    path: bytes
+    new_file: bool = False
+    deleted: bool = False
+    binary: bool = False
+    lines: list[Line] = field(default_factory=list)
+    additions: int = 0
+    removals: int = 0
 
 
 @dataclass(frozen=True)
@@ -48,6 +67,10 @@ class Piece:
     flags: list[Flag] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
     called_by: list[Call] = field(default_factory=list)
+    editor_href: str | None = None
+    disk_changed: bool = False
+    preview: str | None = None
+    binary: bool = False
 
     @property
     def added(self):
@@ -74,9 +97,47 @@ def lines_of(text):
     return lines[:-1] if lines and lines[-1] == '' else lines
 
 
+def disk_path(root: Path, path: str) -> Path | None:
+    parts = path.split('/')
+    if path.startswith('/') or '..' in parts or '\x00' in path:
+        return None
+    if os.name == 'nt':
+        if '\\' in path or ':' in path:
+            return None
+        for part in parts:
+            if part in ('', '.'):
+                continue
+            if hasattr(os.path, 'isreserved'):
+                reserved = os.path.isreserved(part)
+            else:
+                reserved = part.endswith(('.', ' ')) or Path(part).is_reserved()
+            if reserved:
+                return None
+    return root / path
+
+
+def editor_file(root, path):
+    target = disk_path(root, path)
+    if target is None or target == root:
+        return None
+    # A checkout can contain symlinks or Windows junctions pointing outside it.
+    current = root
+    try:
+        for part in target.relative_to(root).parts:
+            current /= part
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+        if stat.S_ISREG(info.st_mode):
+            return quote(target.as_posix().lstrip('/'), safe='/:')
+    except OSError:
+        pass
+    return None
+
+
 def rust_sources(repo, head):
     blobs = {}
-    for entry in git(repo, 'ls-tree', '-rz', head).split('\0'):
+    for entry in git_bytes(repo, 'ls-tree', '-rz', head).decode('utf-8', 'surrogateescape').split('\0'):
         info, _, path = entry.partition('\t')
         if path.endswith('.rs') and info.startswith('100'):
             blobs[path] = info.split()[2]
@@ -109,27 +170,41 @@ def check_rules(repo, head, notes, sources=None):
 
 
 def changes(repo, base, head):
-    """[(path, new_file, added line numbers, {line number: [removed lines shown before it]})]"""
+    """Keep changed rows in patch order, including their old and new line numbers."""
     files, left, right = [], 0, 0
-    patch = git(repo, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff',
-                '--src-prefix=a/', '--dst-prefix=b/', '--no-textconv', '--inter-hunk-context=0', f'{base}...{head}')
-    for line in patch.split('\n'):
+    patch = git_bytes(repo, 'diff', *DIFF_OPTIONS, '-U0', '--src-prefix=a/', '--dst-prefix=b/',
+                      '--submodule=short', '--ignore-submodules=none', '--inter-hunk-context=0',
+                      f'{base}...{head}', '--')
+    for raw in patch.split(b'\n'):
+        line = raw.decode('utf-8', 'replace')
         # Counted, because a removed SQL comment looks like a file header.
         if left and line.startswith('-'):
             left -= 1
-            files[-1][3].setdefault(at, []).append(line[1:].rstrip('\r'))
+            file.lines.append(Line(None, '-', line[1:].rstrip('\r'), old_no=old_no, hunk=at))
+            old_no += 1
         elif right and line.startswith('+'):
             right -= 1
-            files[-1][2].add(no)
+            file.lines.append(Line(no, '+', line[1:].rstrip('\r'), hunk=at))
             no += 1
         elif line.startswith('diff --git '):
-            files.append([line.rsplit(' b/', 1)[-1], False, set(), {}])
-        elif line.startswith('new file'):
-            files[-1][1] = True
-        elif line.startswith(('--- a/', '+++ b/')):
-            files[-1][0] = line[6:].rstrip('\t')
+            # With renames off, the two paths differ only in the a/ and b/ prefixes.
+            header = raw.removeprefix(b'diff --git ')
+            path = header[len(header) // 2 + 1:]
+            if path.startswith(b'"'):
+                path = ast.literal_eval(path.decode('latin1')).encode('latin1')
+            file = FilePatch(path[2:])
+            files.append(file)
+        elif line.startswith('new file mode '):
+            file.new_file = True
+        elif line.startswith('deleted file mode '):
+            file.deleted = True
+        elif line.startswith('Binary files '):
+            file.binary = True
         elif m := HUNK.match(line):
             left, right = (int(n) if n is not None else 1 for n in (m[2], m[4]))
+            file.removals += left
+            file.additions += right
+            old_no = int(m[1])
             no = int(m[3])
             at = no if right else no + 1
     return files
@@ -225,46 +300,98 @@ def link_calls(found, sources):
             target.called_by.append(Call(caller.name, caller.mark, sure))
 
 
+def split_patch(patch, path, source, flag_rules):
+    new_file = patch.new_file
+    if source is None and not (patch.deleted or patch.binary):
+        piece = Piece(path, '', new_file, lines=patch.lines)
+        content = ''.join(line.text + '\n' for line in patch.lines if line.kind == '+')
+        piece.hash = hashlib.sha256(content.encode('utf-8')).hexdigest()[:12]
+        return [piece]
+
+    text = lines_of(source) if source is not None else []
+    added = {line.no: line.hunk for line in patch.lines if line.kind == '+'}
+    removed = defaultdict(list)
+    for line in patch.lines:
+        if line.kind == '-':
+            removed[line.hunk].append(line.text)
+    spans = functions(text) if path.endswith('.rs') else []
+    owner = {no: k for k, (_, first, last) in enumerate(spans) for no in range(first, last + 1)}
+    # A note covers every function with the same name, even unchanged ones.
+    hashes = defaultdict(hashlib.sha256)
+    for no, line in enumerate(text, 1):
+        name = spans[owner[no]][0] if no in owner else ''
+        hashes[name].update((line + '\n').encode('utf-8'))
+    flags = list(file_flags(path, new_file, text, added, removed, flag_rules))
+    flagged = {f.no for f in flags if f.no is not None}
+    touched = {owner[no] for no in added.keys() | removed.keys() | flagged if no in owner}
+    rest = Piece(path, '', new_file, binary=patch.binary)
+    if source is not None and path.lower().endswith('.md'):
+        rest.preview = markdown(text, set(added))
+    parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
+    old_no = 1
+    for no in range(1, len(text) + 2):
+        piece = parts.get(owner.get(no), rest)
+        for lost in removed.get(no, ()):
+            piece.lines.append(Line(None, '-', lost, old_no=old_no, hunk=no))
+            old_no += 1
+        if no <= len(text):
+            if no in added:
+                piece.lines.append(Line(no, '+', text[no - 1], hunk=added[no]))
+            else:
+                if no in flagged or piece is not rest:
+                    piece.lines.append(Line(no, ' ', text[no - 1], old_no=old_no))
+                old_no += 1
+    file_piece = rest if rest.lines or not parts else next(iter(parts.values()))
+    for flag in flags:
+        piece = parts.get(owner.get(flag.no), rest) if flag.no is not None else file_piece
+        piece.flags.append(flag)
+    result = []
+    for piece in [rest, *parts.values()]:
+        if piece.lines or not (added or removed):
+            piece.hash = hashes[piece.name].hexdigest()[:12]
+            result.append(piece)
+    return result
+
+
 def pieces(repo, base, head, notes, sources=None):
     rules, descriptions = notes.get('rules', []), notes.get('functions', [])
     for entry in [*rules, *descriptions]:
         level = entry.get('level')
         if type(level) is not int or not 0 <= level <= 4:
             raise ValueError(f'notes level must be an integer from 0 to 4, got {level!r}')
+    inside, _, cdup = git(repo, 'rev-parse', '--is-inside-work-tree', '--show-cdup').partition('\n')
+    root = Path(repo, cdup.rstrip('\n')).resolve() if inside == 'true' else None
+    dirty = set()
+    if root is not None:
+        dirty = set(git(repo, 'diff', *DIFF_OPTIONS, '--name-only', '-z', head, '--').split('\0'))
     found = []
-    for path, new_file, added, removed in changes(repo, base, head):
-        if path.endswith('.rs') and sources is None:
-            sources = rust_sources(repo, head)
-        try:
-            source = sources[path] if sources and path in sources else git(repo, 'show', f'{head}:{path}')
-            text = lines_of(source)
-        except ValueError:
-            text = []  # the file was deleted
-        spans = functions(text) if path.endswith('.rs') else []
-        owner = {no: k for k, (_, first, last) in enumerate(spans) for no in range(first, last + 1)}
-        # A note covers every function with the same name, even unchanged ones.
-        hashes = defaultdict(hashlib.sha256)
-        for no, line in enumerate(text, 1):
-            name = spans[owner[no]][0] if no in owner else ''
-            hashes[name].update((line + '\n').encode('utf-8'))
-        flags = list(file_flags(path, new_file, text, added, removed, notes.get('flags', [])))
-        flagged = {f.no for f in flags if f.no is not None}
-        touched = {owner[no] for no in added | removed.keys() | flagged if no in owner}
-        rest = Piece(path, '', new_file)
-        parts = {k: Piece(path, spans[k][0], new_file) for k in sorted(touched)}
-        for no in range(1, len(text) + 2):
-            piece = parts.get(owner.get(no), rest)
-            piece.lines += [Line(None, '-', t) for t in removed.get(no, [])]
-            if no <= len(text) and (no in added or no in flagged or piece is not rest):
-                piece.lines.append(Line(no, '+' if no in added else ' ', text[no - 1]))
-        file_piece = rest if rest.lines or not parts else next(iter(parts.values()))
-        for flag in flags:
-            piece = parts.get(owner.get(flag.no), rest) if flag.no is not None else file_piece
-            piece.flags.append(flag)
-        for piece in [rest, *parts.values()]:
-            if piece.lines or not (added or removed):
-                piece.hash = hashes[piece.name].hexdigest()[:12]
-                found.append(piece)
+    for patch in changes(repo, base, head):
+        path = patch.path.decode('utf-8', 'backslashreplace')
+        readable_path = path.encode('utf-8') == patch.path
+        source = None
+        if not patch.deleted and not patch.binary and readable_path:
+            if path.endswith('.rs') and sources is None:
+                sources = rust_sources(repo, head)
+            if sources and path in sources:
+                source = sources[path]
+            else:
+                try:
+                    source = git(repo, 'cat-file', 'blob', f'{head}:{path}')
+                except (ValueError, OSError):
+                    pass  # The patch still has both sides of every change.
+        cards = split_patch(patch, path, source, notes.get('flags', []))
+        counts = sum(card.added for card in cards), sum(card.removed for card in cards)
+        if counts != (patch.additions, patch.removals):
+            raise ValueError(f'{path}: cards show +{counts[0]} -{counts[1]}, '
+                             f'patch has +{patch.additions} -{patch.removals}')
+        editor_path = editor_file(root, path) if root is not None and readable_path else None
+        for piece in cards:
+            if editor_path is not None:
+                line = next((row.no if row.kind == '+' else row.hunk
+                             for row in piece.lines if row.kind != ' '), 1)
+                piece.editor_href = f'vscode://file/{editor_path}:{line}'
+                piece.disk_changed = path in dirty or patch.deleted or (source is None and not patch.binary)
+        found.extend(cards)
     seen = defaultdict(int)
     for piece in found:
         shown = json.dumps([piece.path, piece.name, [(l.kind, l.text) for l in piece.lines]])
@@ -291,28 +418,76 @@ LEVELS = [
     (4, 'Đọc tên test', 'Test mới. Tên test nói app hứa điều gì.'),
 ]
 CSS = '''
-html{color-scheme:light}:root{--bg:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e7;--soft:#f6f6f7;--add:#dff4e5;--del:#fce5e5;--mark:#b25000}
+html{color-scheme:light}:root{--bg:#f6f6f7;--card:#fff;--fg:#1c1c1e;--dim:#6e6e73;--line:#e5e5e7;--soft:#f6f6f7;--add:#dff4e5;--del:#fce5e5;--mark:#b25000}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 "Segoe UI",system-ui,sans-serif}
-main{max-width:1360px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
+main{max-width:1400px;margin:0 auto;padding:32px 24px 80px}h1{font-size:24px;margin:0 0 4px}h2{font-size:18px;margin:0}
 .dim,.sum{color:var(--dim)}.flow{margin:20px 0 0}.flow b{font-weight:600}
+.columns{display:none;gap:8px;margin-top:16px}.columns button,.views button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+.columns [aria-pressed="true"],.views [aria-pressed="true"]{border-color:var(--dim);font-weight:600}
+.views{display:flex;gap:4px;font-size:13px}
 .rules{margin-top:20px;text-align:left}.rules th,.rules td{padding:6px 12px 6px 0}.rules td{font-weight:normal}.missing{color:#a51e24}
 .level-index{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:20px}.level-index a{color:inherit;text-underline-offset:3px}
 section{margin-top:44px;border-top:1px solid var(--line);padding-top:18px}.head{display:flex;gap:12px;align-items:baseline}
 .head .n{margin-left:auto;color:var(--dim);white-space:nowrap}
-.warn h2{color:var(--mark)}.fn{margin-top:26px}.fn h3{font-size:16px;margin:0;font-weight:600}.where{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+.warn h2{color:var(--mark)}.fn{margin-top:16px;background:var(--card);border:1px solid var(--line);border-radius:10px}
+.bar{position:sticky;top:0;z-index:1;display:flex;align-items:baseline;gap:4px 16px;flex-wrap:wrap;padding:8px 16px;background:var(--card);border-bottom:1px solid var(--line);border-radius:10px 10px 0 0}
+.bar strong{overflow-wrap:anywhere}.bar .size{color:var(--dim);white-space:nowrap;margin-right:auto}
+.bar .act{color:inherit;font-size:13px;white-space:nowrap;text-underline-offset:2px}
+.file-view main{max-width:none}
+.file-view main>section{margin-top:0;border:0;padding:0}
+.file-view main>section:not(:has(.fn:not([hidden]))),
+.file-view main>section>:is(.head,.sum),.file-view main>section>details>summary,
+.file-view main>:is(.flow,.level-index,.rules){display:none}
+.fn-body{padding:12px 16px 16px}.fn h3{font-size:16px;margin:0;font-weight:600}.where{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
 .where a{color:inherit;text-underline-offset:2px}
-.two{display:grid;gap:20px;margin-top:10px}@media(min-width:1000px){.two{grid-template-columns:minmax(300px,5fr) 8fr}.say{position:sticky;top:16px;align-self:start}}
-.two>*{min-width:0}table{border-collapse:collapse;width:100%}td{vertical-align:top;padding:6px 0;border-bottom:1px solid var(--line)}
+.say{margin-top:8px;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%}td{vertical-align:top;padding:6px 0;border-bottom:1px solid var(--line)}
 td+td{padding-left:14px;font-weight:600}.note{margin:12px 0 0;color:var(--mark)}
-pre{margin:0;padding:8px 0;background:var(--soft);border-radius:8px;overflow:auto;max-height:560px;font:12.5px/1.6 Consolas,ui-monospace,monospace}
-pre span{position:relative;display:block;min-width:max-content;padding-right:12px}pre i{display:inline-block;width:60px;padding-right:20px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
+.code{margin:8px 0 0;padding:8px 0;background:var(--soft);border-radius:8px;font:13.5px/1.6 Consolas,ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.code span{position:relative;display:block;min-width:0;padding:0 12px 0 60px}
+.code i{position:absolute;left:0;width:60px;padding-right:20px;text-align:right;color:var(--dim);font-style:normal;user-select:none}
+.code b{font-weight:normal}
+.code .k{color:#68259a}.code .t{color:#005e63}.code .f{color:#17469d}.code .s{color:#8c3d13}.code .c{color:#4d5a50}
+.code .twin{display:none}
+@media(min-width:900px){
+    .columns{display:flex}
+    :root:not([data-cols="1"]) .sides{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:1px;background:linear-gradient(var(--line),var(--line)) center/1px 100% no-repeat var(--soft)}
+    :root:not([data-cols="1"]) .sides span{grid-row:var(--r);grid-column:2}
+    :root:not([data-cols="1"]) .sides :is(.del,.twin){display:block;grid-column:1}
+}
 .add{background:var(--add)}.del{background:var(--del)}
 .add::before{content:"+";color:#17632d}.del::before{content:"−";color:#a51e24}
 .add::before,.del::before{position:absolute;top:0;left:45px;user-select:none}
-summary{cursor:pointer;color:var(--dim)}details>pre{margin-top:8px}.fn details{margin-top:6px}
+summary{cursor:pointer;color:var(--dim)}.fn details{margin-top:6px}
 .flags{color:#a51e24;margin:8px 0}.flags ul{margin:0;padding-left:22px}.flagged{box-shadow:inset 3px 0 #b4232b;background:#ffedbf}
+.preview{margin-top:12px;max-width:100%;overflow-x:auto;overflow-wrap:anywhere;line-height:1.6}
+.preview :is(h1,h2,h3,h4,h5,h6,p,ul,ol,blockquote,pre,table){margin:.65em 0}
+.preview .new{border-left:3px solid #38965b;padding-left:12px}
+.preview blockquote{border-left:3px solid var(--line);padding-left:12px;color:var(--dim)}
+.preview pre,.preview code{background:var(--soft);border-radius:4px}
+.preview pre{padding:10px;overflow-x:auto}.preview :is(th,td){border:1px solid var(--line);padding:4px 8px;text-align:left}
+.preview td{font-weight:normal}.preview th{background:var(--soft)}
 '''
 SCRIPT = '''
+const columnButtons = document.querySelectorAll('.columns button');
+function setColumns(cols) {
+    document.documentElement.dataset.cols = cols;
+    for (const button of columnButtons) {
+        button.setAttribute('aria-pressed', String(button.dataset.cols === cols));
+    }
+}
+let cols = '2';
+try {
+    if (localStorage.getItem('dd:cols') === '1') cols = '1';
+} catch {}
+setColumns(cols);
+for (const button of columnButtons) {
+    button.addEventListener('click', () => {
+        setColumns(button.dataset.cols);
+        try {
+            localStorage.setItem('dd:cols', button.dataset.cols);
+        } catch {}
+    });
+}
 const boxes = Array.from(document.querySelectorAll('input[data-mark]'));
 const count = document.getElementById('read-count');
 function updateReadCount() {
@@ -332,6 +507,37 @@ for (const box of boxes) {
     });
 }
 updateReadCount();
+window.addEventListener('storage', event => {
+    try {
+        if (event.storageArea !== localStorage) return;
+        for (const box of boxes) {
+            const key = 'dd:' + box.dataset.mark;
+            if (event.key === null || event.key === key) {
+                box.checked = localStorage.getItem(key) === '1';
+            }
+        }
+        updateReadCount();
+    } catch {}
+});
+const cards = Array.from(document.querySelectorAll('.fn[data-file]'));
+for (const card of cards) {
+    const buttons = card.querySelectorAll('.views button');
+    for (const button of buttons) {
+        button.addEventListener('click', () => {
+            for (const other of buttons) other.setAttribute('aria-pressed', String(other === button));
+            for (const panel of card.querySelectorAll('[data-panel]')) {
+                panel.hidden = panel.dataset.panel !== button.dataset.view;
+            }
+        });
+    }
+}
+const pageTitle = document.title;
+const openedForFile = new Set();
+function openForFile(details) {
+    if (details.open) return;
+    details.open = true;
+    openedForFile.add(details);
+}
 function revealTarget() {
     const target = document.getElementById(location.hash.slice(1));
     if (!target) return;
@@ -340,21 +546,156 @@ function revealTarget() {
     }
     target.scrollIntoView();
 }
-window.addEventListener('hashchange', revealTarget);
-if (location.hash) revealTarget();
+function showHash() {
+    const file = location.hash.startsWith('#file-') ? location.hash.slice(6) : '';
+    const selected = cards.find(card => card.dataset.file === file);
+    document.documentElement.classList.toggle('file-view', Boolean(selected));
+    document.title = selected ? selected.querySelector('.bar strong').textContent : pageTitle;
+    for (const details of openedForFile) details.open = false;
+    openedForFile.clear();
+    for (const card of cards) {
+        card.hidden = Boolean(selected) && card.dataset.file !== file;
+        if (!selected || card.hidden) continue;
+        const group = card.closest('details');
+        if (group) openForFile(group);
+        for (const details of card.querySelectorAll('details')) openForFile(details);
+    }
+    if (!selected) revealTarget();
+}
+window.addEventListener('hashchange', showHash);
+showHash();
 '''
+
+
+RUST_KEYWORDS = frozenset('''
+    Self abstract as async await become box break const continue crate do dyn else enum extern
+    false final fn for gen if impl in let loop match mod move mut override priv pub ref return
+    self static struct super trait true try type typeof union unsafe unsized use virtual where
+    while yield
+'''.split())
+RUST_TYPES = frozenset('bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize'.split())
+RUST_COLOUR_STRING = re.compile(
+    r'(?:b|c)?r(?P<hash>#*)".*?(?:"(?P=hash)|\Z)|'
+    r'(?:b|c)?"(?:\\.|[^"\\])*(?:"|\\?\Z)', re.DOTALL)
+RUST_LIFETIME = re.compile(r"'[^\W\d]\w*")
+
+
+def _is_rust_type(name):
+    return name in RUST_TYPES or (name != 'Self' and name.removeprefix('r#')[:1].isupper())
+
+
+def _rust_colour_tokens(source):
+    pos = 0
+    while pos < len(source):
+        if match := RUST_COLOUR_STRING.match(source, pos):
+            end, kind = match.end(), 's'
+        else:
+            match = RUST.match(source, pos)
+            word = match[0]
+            end, kind = match.end(), ''
+            if word == '/*':
+                depth = 1
+                end, kind = len(source), 'c'
+                for mark in BLOCK.finditer(source, match.end()):
+                    depth += 1 if mark[0] == '/*' else -1
+                    if not depth:
+                        end = mark.end()
+                        break
+            elif word.startswith('//'):
+                kind = 'c'
+            elif word.startswith("'") and word != "'":
+                kind = 's'
+            elif word == 'b' and source.startswith("'", end):
+                char = RUST.match(source, end)
+                if char[0] != "'":
+                    end, kind = char.end(), 's'
+            elif word == "'" and (lifetime := RUST_LIFETIME.match(source, pos)):
+                end = lifetime.end()
+            elif word == '!' and source.startswith('=', end):
+                end += 1
+        yield source[pos:end], kind
+        pos = end
+
+
+def colour(lines: list[str]) -> list[str]:
+    """Escape Rust source and give each line its own syntax tags."""
+    parts = list(_rust_colour_tokens('\n'.join(lines)))
+    words = [i for i, (word, kind) in enumerate(parts) if kind != 'c' and not word.isspace()]
+    words.append(len(parts))
+    previous = ''
+    for index, next_index in pairwise(words):
+        word, kind = parts[index]
+        if not kind and word.removeprefix('r#').isidentifier():
+            following = parts[next_index][0] if next_index < len(parts) else ''
+            if word in RUST_KEYWORDS:
+                kind = 'k'
+            elif previous == 'fn' or following in ('(', '!'):
+                kind = 'f'
+            elif _is_rust_type(word):
+                kind = 't'
+            parts[index] = word, kind
+        previous = word
+
+    rendered = []
+    for word, kind in parts:
+        escaped = esc(word)
+        if kind:
+            escaped = '\n'.join(f'<b class="{kind}">{part}</b>' if part else ''
+                                for part in escaped.split('\n'))
+        rendered.append(escaped)
+    fragments = iter(''.join(rendered).split('\n'))
+    return ['\n'.join(islice(fragments, line.count('\n') + 1)) for line in lines]
+
+
+def _colour_piece(lines):
+    rendered = [''] * len(lines)
+    for removed in (False, True):
+        side = [(index, line.old_no if removed else line.no, line.text)
+                for index, line in enumerate(lines) if (line.kind == '-') == removed]
+        first = 0
+        while first < len(side):
+            end = first + 1
+            while end < len(side):
+                previous = side[end - 1][1]
+                if previous is None or side[end][1] != previous + 1:
+                    break
+                end += 1
+            run = side[first:end]
+            for (index, _, _), text in zip(run, colour([text for _, _, text in run])):
+                rendered[index] = text
+            first = end
+    return rendered
 
 
 def code(piece):
     kinds = {'+': 'add', '-': 'del', ' ': ''}
     flagged = {flag.no for flag in piece.flags if flag.no is not None}
+    present = {line.kind for line in piece.lines}
+    # Firefox clamps explicit grid row numbers on very long diffs.
+    sides = len(piece.lines) <= 9999 and (len(present) > 1 or ' ' in present)
+    texts = iter(_colour_piece(piece.lines) if piece.path.endswith('.rs')
+                 else (esc(line.text) for line in piece.lines))
     rows = []
-    for line in piece.lines:
-        kind = kinds[line.kind]
-        if line.no in flagged:
-            kind = f'{kind} flagged'.strip()
-        rows.append(f'<span class="{kind}"><i>{line.no or ""}</i>{esc(line.text) or " "}</span>')
-    return '<pre>' + ''.join(rows) + '</pre>'
+    row = 0
+    for _, lines in groupby(piece.lines, key=lambda line: (line.hunk, line.kind == ' ')):
+        offsets = {'+': 0, '-': 0}
+        for line in lines:
+            if line.kind == ' ':
+                row += 1
+                line_row = row
+            else:
+                offsets[line.kind] += 1
+                line_row = row + offsets[line.kind]
+            kind = kinds[line.kind]
+            if line.no in flagged:
+                kind = f'{kind} flagged'.strip()
+            number = line.old_no if line.kind == '-' else line.no
+            text = next(texts) or ' '
+            rows.append(f'<span class="{kind}" style="--r:{line_row}"><i>{number or ""}</i>{text}</span>')
+            if sides and line.kind == ' ':
+                rows.append(f'<span class="twin" style="--r:{line_row}"><i>{line.old_no or ""}</i>{text}</span>')
+        row += max(offsets.values())
+    return f'<pre class="code{" sides" if sides else ""}">{"".join(rows)}</pre>'
 
 
 def flag_rows(flags):
@@ -385,24 +726,38 @@ def call_line(label, calls):
 
 
 def show(piece):
-    size = f'{piece.added} dòng mới' + (f', {piece.removed} dòng bỏ' if piece.removed else '')
-    head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3><div class="where">{esc(piece.path)} · {size}</div>'
+    size = f'+{piece.added} dòng mới · −{piece.removed} dòng bỏ'
+    file_id = hashlib.sha256(piece.path.encode('utf-8')).hexdigest()[:16]
+    editor = (f'<a class="act" href="{esc(piece.editor_href)}">VS Code</a>' if piece.editor_href
+              else '<span class="dim">file không có trên đĩa</span>')
+    views = ('<div class="views" role="group" aria-label="Cách xem Markdown">'
+             '<button type="button" data-view="diff" aria-pressed="true">Diff</button>'
+             '<button type="button" data-view="render" aria-pressed="false">Xem bản render</button></div>'
+             if piece.preview is not None else '')
+    bar = (f'<div class="bar"><strong>{esc(piece.path)}</strong><span class="size">{size}</span>{views}'
+           f'<a class="act" href="#file-{file_id}" target="_blank" rel="noopener">↗ Tab riêng</a>{editor}</div>')
+    head = f'<h3>{esc(piece.name) or "Ngoài hàm"}</h3>'
     head += call_line('Gọi tới', piece.calls) + call_line('Được gọi từ', piece.called_by)
     head += f'<label class="dim"><input type="checkbox" data-mark="{esc(piece.mark)}" autocomplete="off"> Đã đọc</label>'
+    if piece.disk_changed:
+        head += '<p class="note">Số dòng có thể lệch vì file trên đĩa khác với phiên bản đang được xem.</p>'
     if piece.stale:
         head += '<p class="note"><b>Mô tả đã cũ.</b> Code đã thay đổi từ khi viết mô tả.</p>'
-    body = code(piece)
+    body = '<p>Git coi đây là file nhị phân, không hiện nội dung.</p>' if piece.binary else code(piece)
+    if piece.preview is not None:
+        body = (f'<div data-panel="diff">{body}</div>'
+                f'<div class="preview" data-panel="render" hidden>{piece.preview}</div>')
     if piece.flags:
         rows = flag_rows(piece.flags)
         body = f'<div><div class="flags"><b>Cờ đỏ</b><ul>{rows}</ul></div>{body}</div>'
-    elif piece.level != 1 and not piece.stale:
+    elif piece.preview is None and not piece.binary and piece.level != 1 and not piece.stale:
         body = f'<details><summary>Xem code</summary>{body}</details>'
-    start = f'<div class="fn" id="fn-{esc(piece.mark)}">{head}'
-    if not piece.say:
-        return f'{start}<div class="two" style="grid-template-columns:1fr">{body}</div></div>'
+    start = f'<div class="fn" id="fn-{esc(piece.mark)}" data-file="{file_id}">{bar}<div class="fn-body">{head}'
     rows = ''.join('<tr>' + ''.join(f'<td>{esc(part.strip())}</td>' for part in line.split('→', 1)) + '</tr>' for line in piece.say)
+    table = f'<table>{rows}</table>' if rows else ''
     note = f'<p class="note"><b>Để ý:</b> {esc(piece.note)}</p>' if piece.note else ''
-    return f'{start}<div class="two"><div class="say"><table>{rows}</table>{note}</div><div>{body}</div></div></div>'
+    say = f'<div class="say">{table}{note}</div>' if table or note else ''
+    return f'{start}{say}{body}</div></div>'
 
 
 def rules_table(rules):
@@ -443,6 +798,9 @@ def page(found, notes, head, rules=()):
             f'<title>{title}</title><style>{CSS}</style><main><h1>{title}</h1><div class="dim">Tính đến commit {esc(head)} · '
             f'{sum(p.added + p.removed for p in found)} dòng thay đổi · '
             f'<span id="read-count" aria-live="polite">đã đọc 0/{len(found)}</span></div>'
+            '<div class="columns" role="group" aria-label="Bố cục diff">'
+            '<button type="button" data-cols="1" aria-pressed="false">Một cột</button>'
+            '<button type="button" data-cols="2" aria-pressed="true">Hai cột</button></div>'
             + (f'<p class="flow">{flow}</p>' if flow else '') + index + rules_table(rules) + ''.join(out)
             + f'</main><script>{SCRIPT}</script></html>')
 
